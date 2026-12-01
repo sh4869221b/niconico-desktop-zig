@@ -17,6 +17,30 @@ const key = test_win.key;
 const painted = test_win.painted;
 const Counts = test_win.Counts;
 
+const PaintProbe = struct {
+    frame: model.Frame,
+    stage: render.Stage = .{},
+    presented: ?bool = null,
+
+    const Proc = *const fn (win.H, u32, usize, isize, usize, usize) callconv(.winapi) isize;
+    extern "comctl32" fn SetWindowSubclass(win.H, Proc, usize, usize) callconv(.winapi) i32;
+    extern "comctl32" fn RemoveWindowSubclass(win.H, Proc, usize) callconv(.winapi) i32;
+    extern "comctl32" fn DefSubclassProc(win.H, u32, usize, isize) callconv(.winapi) isize;
+
+    fn handler(hwnd: win.H, msg: u32, wp: usize, lp: isize, _: usize, context: usize) callconv(.winapi) isize {
+        if (msg != 0x000f) return DefSubclassProc(hwnd, msg, wp, lp);
+        const probe: *PaintProbe = @ptrFromInt(context);
+        probe.presented = probe.stage.paint(hwnd, .{ .frame = probe.frame }, null, false);
+        return 0;
+    }
+
+    fn update(probe: *PaintProbe, hwnd: win.H, rect: win.Rect) !bool {
+        probe.presented = null;
+        if (win.InvalidateRect(hwnd, &rect, 0) == 0 or win.UpdateWindow(hwnd) == 0) return error.CouldNotUpdateStage;
+        return probe.presented orelse error.MissingPaintMessage;
+    }
+};
+
 fn checkPartialPaint(h: win.H, image: model.Frame) !void {
     var client: win.Rect = .{};
     if (win.GetClientRect(h, &client) == 0) return error.MissingStage;
@@ -24,15 +48,15 @@ fn checkPartialPaint(h: win.H, image: model.Frame) !void {
     narrow.width = 1;
     const region = (model.Rect{ .w = client.right, .h = client.bottom }).fit(narrow.width, narrow.height);
     if (region.x == 0 or region.w == 0) return error.ExpectedLetterbox;
-    var scratch: render.Stage = .{};
-    defer scratch.deinit();
+    var probe: PaintProbe = .{ .frame = narrow };
+    defer probe.stage.deinit();
     _ = win.UpdateWindow(h);
+    if (PaintProbe.SetWindowSubclass(h, PaintProbe.handler, 1, @intFromPtr(&probe)) == 0) return error.CouldNotObservePaint;
     defer _ = win.InvalidateRect(h, null, 0);
-    _ = win.InvalidateRect(h, &.{ .right = 1, .bottom = 1 }, 0);
-    if (scratch.paint(h, .{ .frame = narrow }, null, false)) return error.LetterboxReportedAsPicture;
+    defer _ = PaintProbe.RemoveWindowSubclass(h, PaintProbe.handler, 1);
+    if (try probe.update(h, .{ .right = 1, .bottom = 1 })) return error.LetterboxReportedAsPicture;
     const x = region.x + @divTrunc(region.w, 2);
-    _ = win.InvalidateRect(h, &.{ .left = x, .right = x + 1, .bottom = 1 }, 0);
-    if (!scratch.paint(h, .{ .frame = narrow }, null, false)) return error.VisiblePictureNotReported;
+    if (!try probe.update(h, .{ .left = x, .right = x + 1, .bottom = 1 })) return error.VisiblePictureNotReported;
 }
 
 const Phase = enum { home, tag, results, unavailable, masked, detail, player, hidden, minimized, paused, muted, seek, comment, fail_stream, retry, retried, reopened_detail, reused, closed, closing_browser, done };
@@ -62,7 +86,8 @@ const Harness = struct {
     mutes: u32 = 0,
     minimized_at: u64 = 0,
     minimized_intervals: u8 = 0,
-    fastest_minimized_ms: u64 = std.math.maxInt(u64),
+    minimized_samples: [7]u64 = @splat(0),
+    median_minimized_ms: u64 = 0,
     failed_ticket: u64 = 0,
     counts: Counts = .{},
     failed: bool = false,
@@ -162,11 +187,14 @@ const Harness = struct {
             },
             .minimized => {
                 const now = GetTickCount64();
-                self.fastest_minimized_ms = @min(self.fastest_minimized_ms, now - self.minimized_at);
+                // The first timer can already be queued when the window is minimized.
+                if (self.minimized_intervals != 0) self.minimized_samples[self.minimized_intervals - 1] = now - self.minimized_at;
                 self.minimized_at = now;
                 self.minimized_intervals += 1;
-                if (self.minimized_intervals == 8) {
-                    if (win.IsIconic(play) == 0 or self.fastest_minimized_ms >= 100) self.failed = true;
+                if (self.minimized_intervals == self.minimized_samples.len + 1) {
+                    std.mem.sort(u64, &self.minimized_samples, {}, std.sort.asc(u64));
+                    self.median_minimized_ms = self.minimized_samples[self.minimized_samples.len / 2];
+                    if (win.IsIconic(play) == 0 or self.median_minimized_ms >= 100) self.failed = true;
                     _ = win.ShowWindow(play, 9);
                     key(child(play, .stage), 0x20);
                     self.step(.paused);
@@ -334,12 +362,12 @@ pub fn main() !void {
     harness.cards[2].thumbnail = harness.frame;
     try windows.run(.{ .context = &harness, .dispatch = Harness.dispatch, .poll = Harness.poll, .on_presented = Harness.presented });
     if (harness.failed or harness.phase != .done or harness.closes != 2 or harness.mutes != 1) {
-        std.debug.print("UI smoke failed at {s}, opens {d}, closes {d}, fastest minimized poll {d} ms.\n", .{
-            @tagName(harness.phase), harness.opens, harness.closes, harness.fastest_minimized_ms,
+        std.debug.print("UI smoke failed at {s}, opens {d}, closes {d}, median minimized poll {d} ms.\n", .{
+            @tagName(harness.phase), harness.opens, harness.closes, harness.median_minimized_ms,
         });
         return error.UISmokeFailed;
     }
-    std.debug.print("UI smoke passed. Blue frame pixels {d}, red comment pixels {d}, opens {d}, closes {d}, fastest minimized poll {d} ms.\n", .{
-        harness.counts.video, harness.counts.red, harness.opens, harness.closes, harness.fastest_minimized_ms,
+    std.debug.print("UI smoke passed. Blue frame pixels {d}, red comment pixels {d}, opens {d}, closes {d}, median minimized poll {d} ms.\n", .{
+        harness.counts.video, harness.counts.red, harness.opens, harness.closes, harness.median_minimized_ms,
     });
 }
