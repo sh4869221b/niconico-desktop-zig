@@ -47,22 +47,22 @@ jobs:
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           zig test -O ReleaseSafe src/ui/root.zig
-          zig test -O ReleaseSafe --dep playback_contract -Mroot=src/ui/pixels_test.zig -Mplayback_contract=src/integration/media.zig
-          zig test -O ReleaseSafe --dep playback_contract -Mroot=src/ui/output_test.zig -Mplayback_contract=src/integration/media.zig
+          zig test -O ReleaseSafe --dep playback_contract '-Mroot=src/ui/pixels_test.zig' '-Mplayback_contract=src/integration/media.zig'
+          zig test -O ReleaseSafe --dep playback_contract '-Mroot=src/ui/output_test.zig' '-Mplayback_contract=src/integration/media.zig'
           zig test -O ReleaseSafe src/ui/wasapi.zig -lole32
 
       - name: Exercise Win32 controls and read back the GDI picture and comments
         timeout-minutes: 5
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          zig build-exe -O ReleaseSafe -luser32 -lgdi32 -lcomctl32 -limm32 --dep playback_contract -Mroot=src/ui/smoke.zig -Mplayback_contract=src/integration/media.zig -femit-bin=ui-smoke.exe
+          zig build-exe -O ReleaseSafe -luser32 -lgdi32 -lcomctl32 -limm32 --dep playback_contract '-Mroot=src/ui/smoke.zig' '-Mplayback_contract=src/integration/media.zig' '-femit-bin=ui-smoke.exe'
           .\ui-smoke.exe
 
       - name: Exercise threaded Win32 presentation and verify the captured synthetic PCM
         timeout-minutes: 5
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          zig build-exe -O ReleaseSafe -luser32 -lgdi32 -lcomctl32 -limm32 -lole32 --dep playback_contract -Mroot=src/ui/av_smoke.zig -Mplayback_contract=src/integration/media.zig -femit-bin=av-smoke.exe
+          zig build-exe -O ReleaseSafe -luser32 -lgdi32 -lcomctl32 -limm32 -lole32 --dep playback_contract '-Mroot=src/ui/av_smoke.zig' '-Mplayback_contract=src/integration/media.zig' '-femit-bin=av-smoke.exe'
           $pcm = Join-Path $env:RUNNER_TEMP 'fixture-pcm.s16le'
           .\av-smoke.exe --capture-pcm $pcm
           zig run src/ui/check_tone.zig -O ReleaseSafe -- $pcm

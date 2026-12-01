@@ -4,7 +4,7 @@
 
 ## デコーダー側
 
-- 各トラックに対して1つの生産スレッドを使い、映像はデコード後の表示順、音声は PTS 順に投入します。作業を開始した時点の世代番号を持たせます。
+- 各トラックに対して1つの生産スレッドを使い、映像はデコード後の表示順、音声は PTS 順に投入します。作業を開始した時点の世代番号を持たせます。シークで生産スレッドを交換する場合、同じキューへの投入は古い生産者が終わってから次の生産者に引き継ぎます。
 - `putVideo` と `putAudio` は構造体とスライスだけを転送します。`lease = .{ .owned = .{ .context = ptr, .on_release = recycle } }` を付けて、解放コールバックでデコーダーのバッファープールへ返します。プログラムの寿命中不変の素材には `.static_storage` が使えます。
 - 成功時に所有権が移ります。エラーでは所有権が生産者側に残ります。`QueueFull` では同じパケットを保持して再投入し、待機中はキャンセルも確認します。`StaleEpoch` はシークまたは動画切替前の結果なので解放します。`FormatChangeRequiresNewEpoch` は同じ世代でサンプルレートまたはチャンネル数が変わったことを示します。新しい形式を再生するときはホストで世代を切り替えます。
 - コールバック終了時に寿命が切れる復号面や PCM は、投入前にプールへコピーするか、デコーダーから所有権を受け取ってください。表示側から返却されるまでは領域を書き換えられません。
@@ -27,8 +27,8 @@ WASAPI のエラーは呼び出し元へ返り、`sink.last_hresult` に元の H
 リポジトリのルートで次を実行します。Windows では対象の出力を既定の再生デバイスに指定します。テストは青から赤へ切り替わるプレーヤーを開き、左440 Hz・右880 Hz の2秒間の音を出し、終了時に画素数・転送フレーム数・再生時刻・解放したバッファー数を出力します。
 
 ```powershell
-zig test -O ReleaseSafe --dep playback_contract -Mroot=src/ui/output_test.zig -Mplayback_contract=src/integration/media.zig
-zig build-exe -target x86_64-windows-gnu -O ReleaseSafe -lole32 -luser32 -lgdi32 -lcomctl32 -limm32 --dep playback_contract -Mroot=src/ui/av_smoke.zig -Mplayback_contract=src/integration/media.zig -femit-bin=av-smoke.exe
+zig test -O ReleaseSafe --dep playback_contract '-Mroot=src/ui/output_test.zig' '-Mplayback_contract=src/integration/media.zig'
+zig build-exe -target x86_64-windows-gnu -O ReleaseSafe -lole32 -luser32 -lgdi32 -lcomctl32 -limm32 --dep playback_contract '-Mroot=src/ui/av_smoke.zig' '-Mplayback_contract=src/integration/media.zig' '-femit-bin=av-smoke.exe'
 .\av-smoke.exe
 ```
 
