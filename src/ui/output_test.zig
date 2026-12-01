@@ -14,7 +14,7 @@ const Counter = struct {
     }
 };
 
-fn image(t: i64, counter: *Counter, generation: u64) out.Video {
+fn image(t: i64, counter: anytype, generation: u64) out.Video {
     return .{
         .epoch = generation,
         .matrix = .bt709,
@@ -62,10 +62,15 @@ const Fake = struct {
     used: usize = 0,
     buffered: u32 = 0,
     playing: bool = false,
+    closed: bool = false,
     pub fn configure(_: *Fake, _: u32, _: u8) !void {}
-    pub fn close(s: *Fake) void {
+    pub fn resetStream(s: *Fake) void {
         s.playing = false;
         s.buffered = 0;
+    }
+    pub fn close(s: *Fake) void {
+        s.resetStream();
+        s.closed = true;
     }
     pub fn padding(s: *Fake) !u32 {
         return s.buffered;
@@ -86,7 +91,7 @@ const Fake = struct {
     }
 };
 
-fn audio(t: i64, values: []const i16, c: *Counter, epoch: u64) out.Audio {
+fn audio(t: i64, values: []const i16, c: anytype, epoch: u64) out.Audio {
     return .{ .epoch = epoch, .lease = c.lease(), .block = .{ .pts = .{ .ticks = t, .timescale = 1000 }, .sample_rate = 1000, .channels = 1, .samples = values } };
 }
 
@@ -131,8 +136,139 @@ test "full audio queue preserves caller ownership and reports malformed PCM" {
     var bad = audio(0, &.{1}, &c, e);
     bad.block.channels = 2;
     try std.testing.expectError(error.IncompleteAudioBlock, q.putAudio(bad));
+    bad.block.channels = 3;
+    bad.block.samples = &.{ 10, 20, 30 };
+    try std.testing.expectError(error.UnsupportedPCM, q.putAudio(bad));
     for (0..out.Queues.audio_capacity) |i| try q.putAudio(audio(@intCast(i), &.{1}, &c, e));
     try std.testing.expectError(error.QueueFull, q.putAudio(audio(100, &.{1}, &c, e)));
     q.deinit();
     try std.testing.expectEqual(out.Queues.audio_capacity, c.count);
+}
+
+test "a rejected PCM format stays with the producer and leaves valid audio playable" {
+    var q: out.Queues = .{};
+    defer q.deinit();
+    var feeder: out.AudioOutput = .{};
+    var sink: Fake = .{ .room = 8 };
+    defer feeder.reset(&sink);
+    var valid: Counter = .{};
+    var rejected: Counter = .{};
+    const e = q.generation();
+    try q.putAudio(audio(0, &.{1}, &valid, e));
+    var change = audio(1, &.{2}, &rejected, e);
+    change.block.sample_rate = 2000;
+    try std.testing.expectError(error.FormatChangeRequiresNewEpoch, q.putAudio(change));
+    change.block.sample_rate = 1000;
+    change.block.channels = 2;
+    change.block.samples = &.{ 3, 4 };
+    try std.testing.expectError(error.FormatChangeRequiresNewEpoch, q.putAudio(change));
+    try q.putAudio(audio(1, &.{5}, &valid, e));
+    try feeder.pump(&q, &sink, .{});
+    try std.testing.expect(sink.playing);
+    try std.testing.expectEqualSlices(i16, &.{ 1, 5 }, sink.samples[0..sink.used]);
+    try std.testing.expectEqual(@as(usize, 2), valid.count);
+    try std.testing.expectEqual(@as(usize, 0), rejected.count);
+
+    var v: out.VideoOutput = .{};
+    defer v.deinit(a);
+    change.epoch = out.restart(&q, &v, &feeder, &sink);
+    change.block.sample_rate = 2000;
+    change.block.channels = 1;
+    try q.putAudio(change);
+    try feeder.pump(&q, &sink, .{});
+    try std.testing.expectEqual(@as(u32, 2000), feeder.rate);
+    try std.testing.expectEqual(@as(usize, 1), rejected.count);
+}
+
+test "restart cancels the old generation and stops the endpoint before recycling leases" {
+    const Probe = struct {
+        q: *out.Queues,
+        sink: *Fake,
+        epoch: u64,
+        count: usize = 0,
+        released_during_playback: bool = false,
+        released_before_cancel: bool = false,
+
+        fn release(ctx: *anyopaque) void {
+            const p: *@This() = @ptrCast(@alignCast(ctx));
+            p.count += 1;
+            p.released_during_playback = p.released_during_playback or p.sink.playing;
+            p.released_before_cancel = p.released_before_cancel or p.q.generation() == p.epoch;
+        }
+        fn lease(p: *@This()) out.Lease {
+            return .{ .owned = .{ .context = p, .on_release = release } };
+        }
+    };
+    var q: out.Queues = .{};
+    defer q.deinit();
+    var v: out.VideoOutput = .{};
+    defer v.deinit(a);
+    var feeder: out.AudioOutput = .{};
+    var sink: Fake = .{ .room = 1 };
+    defer feeder.reset(&sink);
+    const e = q.generation();
+    var p: Probe = .{ .q = &q, .sink = &sink, .epoch = e };
+    try q.putVideo(image(8, &p, e));
+    try q.putAudio(audio(0, &.{ 1, 2 }, &p, e));
+    try q.putAudio(audio(2, &.{3}, &p, e));
+    try feeder.pump(&q, &sink, .{});
+    try std.testing.expect(sink.playing and feeder.pending != null);
+    try std.testing.expectEqual(@as(usize, 0), p.count);
+    _ = out.restart(&q, &v, &feeder, &sink);
+    try std.testing.expectEqual(@as(usize, 3), p.count);
+    try std.testing.expect(!p.released_during_playback);
+    try std.testing.expect(!p.released_before_cancel);
+    try std.testing.expect(!sink.closed);
+    try std.testing.expect(feeder.pending == null and v.frame == null);
+    try std.testing.expectEqual(@as(?i64, null), try feeder.positionNs(&sink));
+    sink.close();
+    try std.testing.expect(sink.closed);
+}
+
+test "a backpressured decoder releases its rejected lease and resumes in the new generation" {
+    const Worker = struct {
+        q: *out.Queues,
+        blocked: std.Io.Event = .unset,
+        retry: std.Io.Event = .unset,
+        queued: [out.Queues.audio_capacity]Counter = @splat(.{}),
+        caller_owned: Counter = .{},
+        replacement: Counter = .{},
+        result: anyerror!void = {},
+
+        fn produce(self: *@This()) !void {
+            const epoch = self.q.generation();
+            for (&self.queued, 0..) |*c, i| try self.q.putAudio(audio(@intCast(i), &.{1}, c, epoch));
+            const held = audio(out.Queues.audio_capacity, &.{2}, &self.caller_owned, epoch);
+            try std.testing.expectError(error.QueueFull, self.q.putAudio(held));
+            self.blocked.set(std.testing.io);
+            self.retry.waitUncancelable(std.testing.io);
+            try std.testing.expectError(error.StaleEpoch, self.q.putAudio(held));
+            held.lease.release();
+            try self.q.putAudio(audio(0, &.{42}, &self.replacement, self.q.generation()));
+        }
+        fn run(self: *@This()) void {
+            // Wake the test if a producer-side assertion fails before the barrier.
+            defer self.blocked.set(std.testing.io);
+            self.result = self.produce();
+        }
+    };
+    var q: out.Queues = .{};
+    defer q.deinit();
+    var v: out.VideoOutput = .{};
+    defer v.deinit(a);
+    var feeder: out.AudioOutput = .{};
+    var sink: Fake = .{ .room = 1 };
+    defer feeder.reset(&sink);
+    var w: Worker = .{ .q = &q };
+    const thread = try std.Thread.spawn(.{}, Worker.run, .{&w});
+    w.blocked.waitUncancelable(std.testing.io);
+    _ = out.restart(&q, &v, &feeder, &sink);
+    w.retry.set(std.testing.io);
+    thread.join();
+    try w.result;
+    for (w.queued) |c| try std.testing.expectEqual(@as(usize, 1), c.count);
+    try std.testing.expectEqual(@as(usize, 1), w.caller_owned.count);
+    try feeder.pump(&q, &sink, .{});
+    try std.testing.expectEqualSlices(i16, &.{42}, sink.samples[0..sink.used]);
+    try std.testing.expectEqual(@as(usize, 1), w.replacement.count);
 }

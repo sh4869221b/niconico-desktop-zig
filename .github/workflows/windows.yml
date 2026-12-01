@@ -43,6 +43,43 @@ jobs:
       - name: Run unit tests and the executable smoke test
         run: zig build test --summary all
 
+      - name: Test native UI state, decoded frame conversion, queues and WASAPI lifecycle
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          zig test -O ReleaseSafe src/ui/root.zig
+          zig test -O ReleaseSafe --dep playback_contract -Mroot=src/ui/pixels_test.zig -Mplayback_contract=src/integration/media.zig
+          zig test -O ReleaseSafe --dep playback_contract -Mroot=src/ui/output_test.zig -Mplayback_contract=src/integration/media.zig
+          zig test -O ReleaseSafe src/ui/wasapi.zig -lole32
+
+      - name: Exercise Win32 controls and read back the GDI picture and comments
+        timeout-minutes: 5
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          zig build-exe -O ReleaseSafe -luser32 -lgdi32 -lcomctl32 -limm32 --dep playback_contract -Mroot=src/ui/smoke.zig -Mplayback_contract=src/integration/media.zig -femit-bin=ui-smoke.exe
+          .\ui-smoke.exe
+
+      - name: Exercise threaded Win32 presentation and verify the captured synthetic PCM
+        timeout-minutes: 5
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          zig build-exe -O ReleaseSafe -luser32 -lgdi32 -lcomctl32 -limm32 -lole32 --dep playback_contract -Mroot=src/ui/av_smoke.zig -Mplayback_contract=src/integration/media.zig -femit-bin=av-smoke.exe
+          $pcm = Join-Path $env:RUNNER_TEMP 'fixture-pcm.s16le'
+          .\av-smoke.exe --capture-pcm $pcm
+          zig run src/ui/check_tone.zig -O ReleaseSafe -- $pcm
+
+      - name: Exercise WASAPI when the hosted runner has a default render endpoint
+        timeout-minutes: 2
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          .\av-smoke.exe --hosted-endpoint
+          $code = $LASTEXITCODE
+          if ($code -eq 77) {
+            Write-Output '::warning::No default WASAPI render endpoint on this runner. Native UI and pre-device PCM passed. Endpoint playback and loopback were not verified.'
+            exit 0
+          }
+          if ($code -ne 0) { exit $code }
+          Write-Output 'WASAPI accepted the synthetic PCM. Loopback and physical speaker output were not measured.'
+
       - name: Build the Windows x64 executable
         run: zig build -Dtarget=x86_64-windows -Doptimize=ReleaseSafe
 

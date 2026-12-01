@@ -1,5 +1,5 @@
-//! Verify the AV smoke signal in a stereo, 48 kHz, signed little-endian PCM
-//! loopback recording from an isolated playback endpoint.
+//! Verify the AV smoke signal in stereo, 48 kHz, signed little-endian PCM.
+//! Input can be captured before the endpoint or recorded from its loopback.
 const std = @import("std");
 const rate = 48000;
 
@@ -40,5 +40,5 @@ pub fn main(init: std.process.Init) !void {
         if (rms < 100 or fraction < 0.90) return error.MissingChannelTone;
         std.debug.print("Channel {d}: {d} Hz, RMS {d:.2}, tone energy {d:.2}%.\n", .{ ch + 1, hz, rms, fraction * 100 });
     }
-    std.debug.print("Stereo loopback passed: {d} active frames ({d:.4} s).\n", .{ active, @as(f64, @floatFromInt(active)) / rate });
+    std.debug.print("Stereo PCM verified: {d} active frames ({d:.4} s).\n", .{ active, @as(f64, @floatFromInt(active)) / rate });
 }

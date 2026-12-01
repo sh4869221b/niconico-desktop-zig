@@ -77,19 +77,28 @@ pub const Queues = struct {
     audio: Ring(Audio, audio_capacity) = .{},
     // Only the producer for this track touches the ordering marker.
     last_video: ?Stamp = null,
-    last_audio: ?Stamp = null,
+    last_audio: ?struct { epoch: u64, ns: i64, rate: u32, channels: u8 } = null,
     const Stamp = struct { epoch: u64, ns: i64 };
 
     pub fn generation(q: *const Queues) u64 {
         return q.epoch.load(.acquire);
     }
 
-    /// Call on the presentation thread at seek, stream change or close. An
-    /// in-flight publish can still arrive with the old epoch and will be pruned.
-    pub fn advance(q: *Queues) u64 {
-        const epoch = q.epoch.fetchAdd(1, .acq_rel) +% 1;
+    fn nextEpoch(q: *Queues) u64 {
+        return q.epoch.fetchAdd(1, .acq_rel) +% 1;
+    }
+
+    fn discardPrevious(q: *Queues, epoch: u64) void {
         q.video.prune(epoch);
         q.audio.prune(epoch);
+    }
+
+    /// Invalidate queued track data on the consumer thread. For a playing
+    /// stream use restart so playback stops before old leases are returned.
+    /// A publish already in flight can still arrive and will be pruned.
+    pub fn advance(q: *Queues) u64 {
+        const epoch = q.nextEpoch();
+        q.discardPrevious(epoch);
         return epoch;
     }
 
@@ -102,13 +111,21 @@ pub const Queues = struct {
         q.last_video = .{ .epoch = v.epoch, .ns = ns };
     }
 
+    /// Accept interleaved mono or stereo PCM of one format per generation.
     pub fn putAudio(q: *Queues, v: Audio) !void {
         if (v.epoch != q.generation()) return error.StaleEpoch;
-        _ = try v.block.frameCount();
-        const ns = try v.block.pts.nanoseconds();
-        if (q.last_audio) |p| if (p.epoch == v.epoch and p.ns > ns) return error.PresentationOrder;
+        const b = v.block;
+        _ = try b.frameCount();
+        if (b.channels > 2) return error.UnsupportedPCM;
+        const ns = try b.pts.nanoseconds();
+        if (q.last_audio) |p| {
+            if (p.epoch == v.epoch) {
+                if (p.rate != b.sample_rate or p.channels != b.channels) return error.FormatChangeRequiresNewEpoch;
+                if (p.ns > ns) return error.PresentationOrder;
+            }
+        }
         try q.audio.put(v);
-        q.last_audio = .{ .epoch = v.epoch, .ns = ns };
+        q.last_audio = .{ .epoch = v.epoch, .ns = ns, .rate = b.sample_rate, .channels = b.channels };
     }
 
     /// Call after all producers have joined. A concurrently running consumer
@@ -182,13 +199,15 @@ pub const AudioOutput = struct {
     submitted: u64 = 0,
 
     fn releasePending(s: *AudioOutput) void {
-        if (s.pending) |p| p.lease.release();
+        const pending = s.pending;
         s.pending = null;
         s.offset = 0;
+        if (pending) |p| p.lease.release();
     }
 
     pub fn reset(s: *AudioOutput, sink: anytype) void {
-        sink.close();
+        // WASAPI keeps its COM apartment until the host closes the sink.
+        if (@hasDecl(@TypeOf(sink.*), "resetStream")) sink.resetStream() else sink.close();
         s.releasePending();
         s.* = .{};
     }
@@ -220,9 +239,8 @@ pub const AudioOutput = struct {
                 s.start_ns = pts;
                 s.rate = b.sample_rate;
                 s.channels = b.channels;
-            } else if (b.sample_rate != s.rate or b.channels != s.channels) {
-                return error.FormatChangeRequiresNewEpoch;
             }
+            std.debug.assert(s.rate == b.sample_rate and s.channels == b.channels);
             // Round to the nearest source sample when a container timestamp
             // cannot represent an exact PCM sample boundary.
             const offset_ns = @as(i128, pts) - s.start_ns.?;
@@ -261,9 +279,10 @@ pub const AudioOutput = struct {
 /// Presentation-thread boundary for seek, stream replacement and window close.
 /// Stop queued device audio before waiting for the next visible frame.
 pub fn restart(q: *Queues, video: *VideoOutput, audio: *AudioOutput, sink: anytype) u64 {
-    const epoch = q.advance();
+    const epoch = q.nextEpoch();
+    video.clear(epoch);
     audio.reset(sink);
     audio.epoch = epoch;
-    video.clear(epoch);
+    q.discardPrevious(epoch);
     return epoch;
 }
