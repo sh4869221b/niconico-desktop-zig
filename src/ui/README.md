@@ -27,7 +27,7 @@ Windows の起動処理で `try ui.run(host)` を呼びます。`ui` のルー�
 
 ```powershell
 zig test src/ui/root.zig -O ReleaseSafe
-zig test -O ReleaseSafe --dep playback_contract -Mroot=src/ui/pixels_test.zig -Mplayback_contract=src/integration/media.zig
-zig build-exe -target x86_64-windows-gnu -O ReleaseSafe -luser32 -lgdi32 -lcomctl32 -limm32 --dep playback_contract -Mroot=src/ui/smoke.zig -Mplayback_contract=src/integration/media.zig -femit-bin=ui-smoke.exe
+zig test -O ReleaseSafe --dep playback_contract '-Mroot=src/ui/pixels_test.zig' '-Mplayback_contract=src/integration/media.zig'
+zig build-exe -target x86_64-windows-gnu -O ReleaseSafe -luser32 -lgdi32 -lcomctl32 -limm32 --dep playback_contract '-Mroot=src/ui/smoke.zig' '-Mplayback_contract=src/integration/media.zig' '-femit-bin=ui-smoke.exe'
 .\ui-smoke.exe
 ```
