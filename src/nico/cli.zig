@@ -2,6 +2,8 @@
 //! zig run src/nico/cli.zig -- search "音楽" --sort views
 const std = @import("std");
 const nico = @import("root.zig");
+const Reader = @import("decoder_input.zig").Reader;
+const encoded = @import("encoded.zig");
 
 const help =
     \\nico search <語句> [--sort <順位>] [--asc] [--page <番号>]
@@ -10,7 +12,10 @@ const help =
     \\nico list <user_videos|user_mylists|mylist|user_series|series> <ID> [--page <番号>]
     \\nico details <動画ID>
     \\nico comments <動画ID>
-    \\nico stream <動画ID> [auto|economy|high]
+    \\nico stream <動画ID> [auto|economy|high] [--probe-input]
+    \\  使用例  nico stream sm101 high --probe-input
+    \\  各トラックの最初の入力イベントを表示します。区間の場合は初期化データと圧縮データのバイト数も表示します。
+    \\  映像・音声のデコードは未接続です。
     \\nico login  （アプリ内ログインは未対応）
     \\
 ;
@@ -84,12 +89,49 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, client: nico.Client, args: []co
         }
         return;
     }
-    if (std.mem.eql(u8, op, "stream") and (args.len == 2 or args.len == 3)) {
-        const quality = if (args.len == 3) std.meta.stringToEnum(nico.playback.Quality, args[2]) orelse return error.InvalidArguments else .auto;
-        const s = try nico.session.open(arena, client, args[1], now, .{ .quality = quality });
+    if (std.mem.eql(u8, op, "stream")) {
+        const probe = std.mem.eql(u8, args[args.len - 1], "--probe-input");
+        const positional = args[0 .. args.len - @intFromBool(probe)];
+        if ((positional.len != 2 and positional.len != 3) or std.mem.eql(u8, positional[1], "--probe-input")) return error.InvalidArguments;
+        const quality = if (positional.len == 3) std.meta.stringToEnum(nico.playback.Quality, positional[2]) orelse return error.InvalidArguments else .auto;
+        const s = try nico.session.open(arena, client, positional[1], now, .{ .quality = quality });
+        if (probe) {
+            const primary = try probeTrack(arena, client, s, .primary) orelse return error.NoPlayableTracks;
+            const audio = try probeTrack(arena, client, s, .alternate_audio);
+            return writeJson(out, .{ .primary = primary, .alternate_audio = audio });
+        }
         return writeJson(out, .{ .id = s.watch.id, .title = s.watch.title, .quality = quality, .duration_ns = s.video.durationNs(), .video_segments = s.video.media.segments.len, .audio_segments = if (s.audio) |a| a.media.segments.len else null, .codecs = if (s.variant) |v| v.codecs else null });
     }
     return error.InvalidArguments;
+}
+
+const InputSummary = struct {
+    kind: std.meta.Tag(encoded.Event),
+    position_ns: ?u64 = null,
+    duration_ns: ?u64 = null,
+    init_size: ?usize = null,
+    media_size: ?usize = null,
+    reset_decoder: ?bool = null,
+};
+
+fn probeTrack(arena: std.mem.Allocator, client: nico.Client, opened: nico.session.Session, track: encoded.Track) !?InputSummary {
+    var reader = Reader.init(client, opened, track) orelse return null;
+    var data = std.heap.ArenaAllocator.init(arena);
+    defer data.deinit();
+    const event = try reader.next(data.allocator(), 32 << 20);
+    return switch (event) {
+        .segment => |seg| .{
+            .kind = .segment,
+            .position_ns = seg.position_ns,
+            .duration_ns = seg.duration_ns,
+            .init_size = if (seg.init_bytes) |bytes| bytes.len else null,
+            .media_size = seg.bytes.len,
+            .reset_decoder = seg.reset_decoder,
+        },
+        .gap => |gap| .{ .kind = .gap, .position_ns = gap.position_ns, .duration_ns = gap.duration_ns },
+        .seek => |position| .{ .kind = .seek, .position_ns = position },
+        .waiting, .end => .{ .kind = std.meta.activeTag(event) },
+    };
 }
 
 fn renderPage(out: *std.Io.Writer, page: nico.catalog.Page) !void {
@@ -149,18 +191,52 @@ test "CLI renders public output without watch grants, media URLs, or comment aut
     var writer: std.Io.Writer = .fixed(&buffer);
     try run(memory.allocator(), std.testing.io, fixture.client(), &.{ "tag", "猫", "--sort", "views" }, &writer);
     try run(memory.allocator(), std.testing.io, fixture.client(), &.{ "comments", "sm101" }, &writer);
+    const stream_start = writer.buffered().len;
     try run(memory.allocator(), std.testing.io, fixture.client(), &.{ "stream", "sm101" }, &writer);
     const output = writer.buffered();
+    try std.testing.expectEqualStrings("{\"id\":\"sm101\",\"title\":\"自作動画\",\"quality\":\"auto\",\"duration_ns\":2000000000,\"video_segments\":1,\"audio_segments\":1,\"codecs\":\"\"}\n", output[stream_start..]);
     for ([_][]const u8{ "自作動画", "手作り", "\"video_segments\":1" }) |public_field|
         try std.testing.expect(std.mem.indexOf(u8, output, public_field) != null);
     for ([_][]const u8{ "domand.nicovideo.jp", "media-example", "delivery-example", "thread-example", "local-track", "example-author" }) |internal_field|
         try std.testing.expect(std.mem.indexOf(u8, output, internal_field) == null);
     try std.testing.expectEqual(8, fixture.requests);
+    try std.testing.expectEqual(0, fixture.media_reads);
 }
 
 test "unsupported login never initiates a request" {
     var fixture: @import("integration_test.zig").Fixture = .{};
     var writer: std.Io.Writer = .fixed(&.{});
     try std.testing.expectError(error.LoginUnsupported, run(std.testing.allocator, std.testing.io, fixture.client(), &.{"login"}, &writer));
+    try std.testing.expectEqual(0, fixture.requests);
+}
+
+test "stream probe reads the first input from both tracks and exposes only metadata" {
+    var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer memory.deinit();
+    for ([_][]const []const u8{ &.{ "stream", "sm101", "--probe-input" }, &.{ "stream", "sm101", "high", "--probe-input" } }) |args| {
+        var fixture: @import("integration_test.zig").Fixture = .{};
+        var buffer: [1024]u8 = undefined;
+        var writer: std.Io.Writer = .fixed(&buffer);
+        try run(memory.allocator(), std.testing.io, fixture.client(), args, &writer);
+        const fields = "{\"kind\":\"segment\",\"position_ns\":0,\"duration_ns\":2000000000,\"init_size\":4,\"media_size\":4,\"reset_decoder\":true}";
+        try std.testing.expectEqualStrings("{\"primary\":" ++ fields ++ ",\"alternate_audio\":" ++ fields ++ "}\n", writer.buffered());
+        try std.testing.expectEqual(9, fixture.requests);
+        try std.testing.expectEqual(2, fixture.media_reads);
+    }
+}
+
+test "stream rejects invalid probe positions, repetitions and quality before network IO" {
+    var fixture: @import("integration_test.zig").Fixture = .{};
+    var writer: std.Io.Writer = .fixed(&.{});
+    for ([_][]const []const u8{
+        &.{ "stream", "--probe-input" },
+        &.{ "stream", "--probe-input", "high" },
+        &.{ "stream", "sm101", "--probe-input", "high" },
+        &.{ "stream", "sm101", "--probe-input", "--probe-input" },
+        &.{ "stream", "sm101", "wrong", "--probe-input" },
+        &.{ "stream", "sm101", "high", "--unknown" },
+    }) |args| {
+        try std.testing.expectError(error.InvalidArguments, run(std.testing.allocator, std.testing.io, fixture.client(), args, &writer));
+    }
     try std.testing.expectEqual(0, fixture.requests);
 }

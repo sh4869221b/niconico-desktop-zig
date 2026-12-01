@@ -14,9 +14,10 @@ zig build run -- nico list mylist "$MYLIST_ID"
 zig build run -- nico details "$VIDEO_ID"
 zig build run -- nico comments "$VIDEO_ID"
 zig build run -- nico stream "$VIDEO_ID" auto
+zig build run -- nico stream "$VIDEO_ID" auto --probe-input
 ```
 
-`stream` はゲスト用の視聴許可を取得してプレイリストを読み、長さと映像・音声の区間数を出力する。`login` は「アプリ内ログインは未対応です。」を表示して終了コード 1 を返す。ニコニコがアプリに認可を引き渡す正式な方式は未確認で、非公開リストや会員限定再生は未対応。
+`stream` はゲスト用の視聴許可を取得してプレイリストを読み、長さと映像・音声の区間数を出力する。末尾に `--probe-input` を付けると、主プレイリストと代替音声のそれぞれから最初の入力イベントを読む。メディア区間の場合は時刻とバイト数を表示し、欠落区間や配信待ち、終端ではその状態を表示する。この診断の対象はコンテナへの入力で、映像や音声は再生しない。`login` は「アプリ内ログインは未対応です。」を表示して終了コード 1 を返す。ニコニコがアプリに認可を引き渡す正式な方式は未確認で、非公開リストや会員限定再生は未対応。
 
 | 機能 | ゲストでの動作 |
 | --- | --- |
@@ -40,11 +41,13 @@ defer http.deinit();
 try http.initDefaultProxies(process_arena, environ_map);
 const client = nico.Client.init(&http);
 const opened = try nico.session.open(session_arena, client, video_id, unix_ms, .{});
-var cursor = opened.video.cursor();
-const chunk = try cursor.next(segment_arena, client, opened.source.delivery_cookie, 32 << 20);
+var primary = nico.decoder_input.Reader.init(client, opened, .primary).?;
+const event = try primary.next(segment_arena, 32 << 20);
 ```
 
-`chunk` が存在する場合は `init_bytes` と `bytes` をコンテナ読み取りに渡す。代替音声の `opened.audio` は別のカーソルを持つ。シークには各カーソルの `seek(position_ns)` を使う。未終了のプレイリストでは次の区間を得るため目標区間長に合わせて `refresh` を呼ぶ。
+`event.segment` の場合は初期化区間、次にメディア区間をコンテナへ渡す。上限はそれぞれのリソースに適用される。区間アリーナを解放する前に読み終えるか、非同期キューで使うバイト列をコピーする。`.alternate_audio` を指定して音声用の読み取り位置を独立させる。代替音声がない場合は `Reader.init` が `null` を返す。
+
+シークには各トラックの `seek(position_ns)` を使う。次のイベントに表示開始位置が届き、その後は選んだ区間の先頭から初期化データとメディアを取得する。ライブで `.waiting` を受けたら目標区間長に合わせて `refresh(new_snapshot_arena)` を呼ぶ。更新成功時は新しい一覧を読み取る間そのアリーナを保持し、失敗時は以前の一覧を使える。[イベントと時刻の契約](../../docs/integration.md)
 
 ## 再現とデータ出典
 

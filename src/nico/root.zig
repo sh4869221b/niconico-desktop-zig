@@ -7,6 +7,8 @@ pub const details = @import("details.zig");
 pub const playback = @import("playback.zig");
 pub const hls = @import("hls.zig");
 pub const session = @import("session.zig");
+pub const encoded = @import("encoded.zig");
+pub const decoder_input = @import("decoder_input.zig");
 pub const http = @import("http.zig");
 
 test {
@@ -18,4 +20,5 @@ test {
     _ = http;
     _ = @import("client.zig");
     _ = @import("integration_test.zig");
+    _ = @import("decoder_input_test.zig");
 }
