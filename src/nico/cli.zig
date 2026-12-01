@@ -137,7 +137,21 @@ fn probeTrack(arena: std.mem.Allocator, client: nico.Client, opened: nico.sessio
 fn renderPage(out: *std.Io.Writer, page: nico.catalog.Page) !void {
     try writeJson(out, .{ .title = page.title, .page = page.page, .source = page.source, .total = page.total, .more = page.more });
     for (page.items) |row| {
-        try writeJson(out, .{ .id = row.id, .kind = row.kind, .title = row.title, .url = row.url, .tags = row.tags, .duration_seconds = row.duration_seconds, .views = row.views, .comments = row.comments, .masked = row.masked });
+        try writeJson(out, .{
+            .id = row.id,
+            .kind = row.kind,
+            .title = row.title,
+            .url = row.url,
+            .tags = row.tags,
+            .duration_seconds = row.duration_seconds,
+            .views = row.views,
+            .comments = row.comments,
+            .masked = row.masked,
+            .likes = row.likes,
+            .mylists = row.mylists,
+            .posted_at = row.posted_at,
+            .last_comment_at = row.last_comment_at,
+        });
     }
 }
 
@@ -189,7 +203,10 @@ test "CLI renders public output without watch grants, media URLs, or comment aut
     var fixture: @import("integration_test.zig").Fixture = .{};
     var buffer: [4096]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&buffer);
-    try run(memory.allocator(), std.testing.io, fixture.client(), &.{ "tag", "猫", "--sort", "views" }, &writer);
+    try run(memory.allocator(), std.testing.io, fixture.client(), &.{ "tag", "猫", "--sort", "likes" }, &writer);
+    for ([_][]const u8{ "\"likes\":0", "\"mylists\":3", "\"posted_at\":\"2025-02-01T03:00:00Z\"", "\"last_comment_at\":\"2025-02-02T03:00:00Z\"" }) |metric| {
+        try std.testing.expect(std.mem.find(u8, writer.buffered(), metric) != null);
+    }
     try run(memory.allocator(), std.testing.io, fixture.client(), &.{ "comments", "sm101" }, &writer);
     const stream_start = writer.buffered().len;
     try run(memory.allocator(), std.testing.io, fixture.client(), &.{ "stream", "sm101" }, &writer);

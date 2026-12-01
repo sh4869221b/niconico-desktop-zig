@@ -141,8 +141,9 @@ fn fetch(client: *Http.Client, arena: Allocator, request: Request) !Response {
     } else {
         try req.sendBodiless();
     }
-    const response = try req.receiveHead(&.{});
-    const result = try readResponse(arena, client.allocator, request, &req.reader, response.head);
+    const head = try receiveHead(&req.reader);
+    if (!head.keep_alive) conn.closing = true;
+    const result = try readResponse(arena, client.allocator, request, &req.reader, head);
     complete = req.reader.state == .ready;
     return result;
 }
@@ -155,17 +156,16 @@ fn receiveHead(reader: *Http.Reader) !Http.Client.Response.Head {
     while (true) {
         const bytes = try reader.receiveHead();
         if (bytes.len > reader.max_head_len) return error.HttpHeadersOversize;
+        if (bytes.len < 12 or !common.digits(bytes[9..12], 3)) return error.InvalidResponse;
         const head = Http.Client.Response.Head.parse(bytes) catch return error.InvalidResponse;
+        const code = @backingInt(head.status);
+        if (code < 100 or code > 599) return error.InvalidResponse;
         if (head.status.class() != .informational or head.status == .switching_protocols) return head;
     }
 }
 
 fn readResponse(arena: Allocator, scratch: Allocator, request: Request, reader: *Http.Reader, head: Http.Client.Response.Head) !Response {
-    // Validate the status bytes before relying on the enum's numeric value.
-    if (head.bytes.len > reader.max_head_len) return error.InvalidResponse;
-    if (head.bytes.len < 12 or !common.digits(head.bytes[9..12], 3)) return error.InvalidResponse;
     const code: u16 = @backingInt(head.status);
-    if (code < 100 or code > 599) return error.InvalidResponse;
     var result: Response = .{ .status = code, .body = "" };
     if (code < 200 or code >= 300) return result;
 
@@ -175,6 +175,12 @@ fn readResponse(arena: Allocator, scratch: Allocator, request: Request, reader: 
         if (std.ascii.eqlIgnoreCase(header.name, "Content-Range")) {
             if (result.content_range != null) return error.InvalidResponse;
             result.content_range = try arena.dupe(u8, header.value);
+        } else if (code == 206 and std.ascii.eqlIgnoreCase(header.name, "Content-Encoding") and
+            !std.ascii.eqlIgnoreCase(header.value, "identity"))
+        {
+            // HLS byte ranges address the identity representation. A transfer
+            // encoding, by contrast, is removed before interpreting a range.
+            return error.InvalidResponse;
         } else if (request.capture_delivery_cookie and std.ascii.eqlIgnoreCase(header.name, "Set-Cookie")) {
             if (std.mem.startsWith(u8, header.value, "domand_bid=")) {
                 try cookies.append(arena, try arena.dupe(u8, header.value));
@@ -186,10 +192,10 @@ fn readResponse(arena: Allocator, scratch: Allocator, request: Request, reader: 
     if (head.content_length != null and head.transfer_encoding == .chunked) return error.InvalidResponse;
     if (head.content_length) |n| if (n > request.limit) return error.ResponseTooLarge;
     if (head.content_encoding != .identity and head.content_encoding != .gzip and head.content_encoding != .deflate) return error.InvalidResponse;
+    const compressed = head.content_encoding != .identity;
 
     var transfer_buffer: [1024]u8 = undefined;
     const input = reader.bodyReader(&transfer_buffer, head.transfer_encoding, head.content_length);
-    const compressed = head.content_encoding != .identity;
     const storage = if (compressed) scratch else arena;
     const encoded = input.allocRemaining(storage, .limited(request.limit)) catch |err| {
         if (reader.body_err) |specific| return specific;
@@ -206,12 +212,32 @@ fn readResponse(arena: Allocator, scratch: Allocator, request: Request, reader: 
     var encoded_reader: Io.Reader = .fixed(encoded);
     const window = try scratch.alloc(u8, std.compress.flate.max_window_len);
     defer scratch.free(window);
-    var inflater: std.compress.flate.Decompress = .init(&encoded_reader, if (head.content_encoding == .gzip) .gzip else .zlib, window);
-    result.body = inflater.reader.allocRemaining(arena, .limited(request.limit)) catch |err| switch (err) {
-        error.ReadFailed => return error.InvalidResponse,
-        else => |e| return e,
-    };
-    if (inflater.err != null or encoded_reader.bufferedLen() != 0) return error.InvalidResponse;
+    const container: std.compress.flate.Container = if (head.content_encoding == .gzip) .gzip else .zlib;
+    var plain: std.ArrayList(u8) = .empty;
+    defer plain.deinit(arena);
+    while (true) {
+        const start = plain.items.len;
+        var inflater: std.compress.flate.Decompress = .init(&encoded_reader, container, window);
+        // appendRemaining's limit is exclusive, shared by all gzip members.
+        inflater.reader.appendRemaining(arena, &plain, .limited(request.limit - start + 1)) catch |err| switch (err) {
+            error.ReadFailed => return error.InvalidResponse,
+            else => |e| return e,
+        };
+        if (inflater.err != null) return error.InvalidResponse;
+        const member = plain.items[start..];
+        // Zig 0.17.1 exposes the footer fields without verifying them.
+        switch (inflater.container_metadata) {
+            .gzip => |footer| {
+                if (footer.count != @as(u32, @truncate(member.len)) or footer.crc != std.hash.Crc32.hash(member))
+                    return error.InvalidResponse;
+            },
+            .zlib => |footer| if (footer.adler != std.hash.Adler32.hash(member)) return error.InvalidResponse,
+            .raw => unreachable,
+        }
+        if (encoded_reader.bufferedLen() == 0) break;
+        if (container != .gzip) return error.InvalidResponse;
+    }
+    result.body = try plain.toOwnedSlice(arena);
     return result;
 }
 
@@ -330,6 +356,8 @@ fn fixtureResponse(arena: Allocator, request: Request, bytes: []const u8) !Respo
 }
 
 const fixture_request: Request = .{ .method = .GET, .url = "https://origin.invalid/unit", .headers = &.{}, .limit = 1024 };
+// Gzip encoding of "alice" repeated 100 times.
+const fixture_gzip = [_]u8{ 31, 139, 8, 0, 0, 0, 0, 0, 2, 3, 75, 204, 201, 76, 78, 77, 28, 37, 70, 18, 1, 0, 162, 162, 173, 211, 244, 1, 0, 0 };
 
 test "reads framed bodies, captures only requested delivery cookies and content range" {
     var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -341,7 +369,9 @@ test "reads framed bodies, captures only requested delivery cookies and content 
     const anonymous = try fixtureResponse(memory.allocator(), request, sample);
     try std.testing.expectEqual(0, anonymous.set_cookies.len);
     request.capture_delivery_cookie = true;
-    const result = try fixtureResponse(memory.allocator(), request, sample);
+    var wire = sample.*;
+    const result = try fixtureResponse(memory.allocator(), request, &wire);
+    @memset(&wire, 0);
     try std.testing.expectEqualStrings("unit", result.body);
     try std.testing.expectEqualStrings("bytes 2-5/12", result.content_range.?);
     try std.testing.expectEqual(1, result.set_cookies.len);
@@ -356,8 +386,7 @@ test "rejects incomplete framing and bounds both representations of compressed b
     try std.testing.expectError(error.InvalidResponse, fixtureResponse(arena, req, "HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nabc"));
     try std.testing.expectError(error.InvalidResponse, fixtureResponse(arena, req, "HTTP/1.1 200 OK\r\nContent-Length: 8\r\nTransfer-Encoding: chunked\r\n\r\n"));
     try std.testing.expectError(error.InvalidResponse, fixtureResponse(arena, req, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nab"));
-    const compressed = [_]u8{ 31, 139, 8, 0, 0, 0, 0, 0, 2, 3, 75, 204, 201, 76, 78, 77, 28, 37, 70, 18, 1, 0, 162, 162, 173, 211, 244, 1, 0, 0 };
-    const bytes = "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 30\r\n\r\n" ++ compressed;
+    const bytes = "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 30\r\n\r\n" ++ fixture_gzip;
     req.limit = 29;
     try std.testing.expectError(error.ResponseTooLarge, fixtureResponse(arena, req, bytes));
     req.limit = 499;
@@ -370,6 +399,57 @@ test "rejects incomplete framing and bounds both representations of compressed b
     const redirect = try fixtureResponse(arena, req, "HTTP/1.1 302 Found\r\nLocation: https://other.invalid/\r\nContent-Length: 1000000\r\n\r\n");
     try std.testing.expectEqual(302, redirect.status);
     try std.testing.expectEqualStrings("", redirect.body);
+}
+
+test "interim response headers are skipped until the final response" {
+    var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer memory.deinit();
+    var req = fixture_request;
+    req.capture_delivery_cookie = true;
+    const result = try fixtureResponse(memory.allocator(), req, "HTTP/1.1 103 Early Hints\r\nSet-Cookie: domand_bid=provisional\r\n\r\n" ++
+        "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nunit");
+    try std.testing.expectEqual(200, result.status);
+    try std.testing.expectEqualStrings("unit", result.body);
+    try std.testing.expectEqual(0, result.set_cookies.len);
+}
+
+test "gzip members and zlib bodies validate their footers before delivery" {
+    var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const gzip_head = "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n\r\n";
+    const deflate_head = "HTTP/1.1 200 OK\r\nContent-Encoding: deflate\r\n\r\n";
+    const zlib_unit = "\x78\x9c\x2b\xcd\xcb\x2c\x01\x00\x04\x68\x01\xc1";
+    var req = fixture_request;
+    req.limit = 1000;
+    const both = gzip_head ++ fixture_gzip ++ fixture_gzip;
+    const gzip_result = try fixtureResponse(arena, req, both);
+    const expected: [200][5]u8 = @splat("alice".*);
+    try std.testing.expectEqualStrings(std.mem.asBytes(&expected), gzip_result.body);
+    req.limit -= 1;
+    try std.testing.expectError(error.ResponseTooLarge, fixtureResponse(arena, req, both));
+    const zlib_result = try fixtureResponse(arena, req, deflate_head ++ zlib_unit);
+    try std.testing.expectEqualStrings("unit", zlib_result.body);
+    for ([_]usize{ fixture_gzip.len - 8, fixture_gzip.len - 4 }) |footer_byte| {
+        var wrong = fixture_gzip;
+        wrong[footer_byte] ^= 1;
+        try std.testing.expectError(error.InvalidResponse, fixtureResponse(arena, req, gzip_head ++ wrong));
+    }
+    var wrong_zlib = zlib_unit.*;
+    wrong_zlib[wrong_zlib.len - 1] ^= 1;
+    try std.testing.expectError(error.InvalidResponse, fixtureResponse(arena, req, deflate_head ++ wrong_zlib));
+}
+
+test "partial content must match the requested identity representation" {
+    var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer memory.deinit();
+    var req = fixture_request;
+    req.headers = &.{.{ .name = "Range", .value = "bytes=0-499" }};
+    const response = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-499/1000\r\nContent-Encoding: gzip\r\n\r\n" ++ fixture_gzip;
+    try std.testing.expectError(error.InvalidResponse, fixtureResponse(memory.allocator(), req, response));
+    const transfer = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-499/1000\r\nTransfer-Encoding: gzip, chunked\r\n\r\n1e\r\n" ++ fixture_gzip ++ "\r\n0\r\n\r\n";
+    const result = try fixtureResponse(memory.allocator(), req, transfer);
+    try std.testing.expectEqual(500, result.body.len);
 }
 
 const ProxyFixture = struct {

@@ -341,13 +341,6 @@ const Xml = struct {
     }
 };
 
-fn white(cp: u21) bool {
-    return switch (cp) {
-        0x09...0x0d, ' ', 0x85, 0xa0, 0x1680, 0x2000...0x200a, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000 => true,
-        else => false,
-    };
-}
-
 fn validTag(value: []const u8) bool {
     if (value.len == 0 or value.len > 2000 or equal(value, ".") or equal(value, "..")) return false;
     var it = std.unicode.Utf8View.initUnchecked(value).iterator();
@@ -355,7 +348,7 @@ fn validTag(value: []const u8) bool {
     var named = false;
     while (it.nextCodepoint()) |cp| {
         if (cp < 32 or (cp >= 127 and cp <= 159) or count == 500) return false;
-        if (!white(cp)) named = true;
+        if (!common.isSpace(cp)) named = true;
         count += 1;
     }
     return named;
@@ -405,14 +398,14 @@ fn getPublisher(x: *const Xml) !?Publisher {
         return Publisher{
             .kind = .user,
             .id = user,
-            .name = std.mem.trim(u8, x.field(.user_nickname), spaces),
+            .name = common.trimSpace(x.field(.user_nickname)),
             .videos_url = try x.arena.print("https://www.nicovideo.jp/user/{s}/video", .{user}),
             .mylists_url = try x.arena.print("https://www.nicovideo.jp/user/{s}/mylist", .{user}),
             .series_url = try x.arena.print("https://www.nicovideo.jp/user/{s}/series", .{user}),
         };
     }
     const channel = x.field(.ch_id);
-    const label = std.mem.trim(u8, x.field(.ch_name), spaces);
+    const label = common.trimSpace(x.field(.ch_name));
     if (channel.len == 0 and label.len == 0) return null;
     const id = if (std.mem.startsWith(u8, channel, "ch")) channel[2..] else channel;
     var result: Publisher = .{ .kind = .channel, .name = label, .id = null };
@@ -440,7 +433,7 @@ fn htmlTagEnd(text: []const u8) ?usize {
 // Markup is never sent to a renderer capable of executing it. Preserve the
 // visible text and line breaks; the caller can format links from the source.
 pub fn plainDescription(arena: Allocator, source: []const u8) ![]const u8 {
-    if (std.mem.findAny(u8, source, "<&") == null) return std.mem.trim(u8, source, spaces);
+    if (std.mem.findAny(u8, source, "<&") == null) return common.trimSpace(source);
     var out: Bytes = .empty;
     var rest = source;
     while (rest.len != 0) {
@@ -452,7 +445,12 @@ pub fn plainDescription(arena: Allocator, source: []const u8) ![]const u8 {
             // HTML character references left after the enclosing XML decode.
             if (std.mem.findScalar(u8, rest[0..@min(36, rest.len)], ';')) |end| {
                 const name = rest[1..end];
-                const cp = if (equal(name, "nbsp")) @as(?u21, 0xa0) else entity(name);
+                const cp: ?u21 = if (equal(name, "nbsp"))
+                    0xa0
+                else if (equal(name, "copy") or equal(name, "COPY"))
+                    0xa9
+                else
+                    entity(name);
                 if (cp) |c| {
                     try putCodepoint(arena, &out, c);
                     rest = rest[end + 1 ..];
@@ -493,7 +491,7 @@ pub fn plainDescription(arena: Allocator, source: []const u8) ![]const u8 {
         try out.append(arena, rest[0]);
         rest = rest[1..];
     }
-    return std.mem.trim(u8, out.items, spaces);
+    return common.trimSpace(out.items);
 }
 
 pub fn parse(arena: Allocator, request_id: []const u8, body: []const u8) !Details {
@@ -693,4 +691,17 @@ test "line endings, supplementary characters, entity boundaries and CDATA" {
     try std.testing.expectEqualStrings("d\ne\nf\rg", info.title);
     try std.testing.expectEqualStrings("曲 🎵 & 続き", info.description);
     try std.testing.expectEqualStrings("歌", info.tags.?[0]);
+}
+
+test "details trim Japanese whitespace around publisher names and visible descriptions" {
+    var pool = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    try std.testing.expectEqualStrings("春　の曲", try plainDescription(a, "　春　の曲\u{a0}"));
+    try std.testing.expectEqualStrings("© / ©", try plainDescription(a, " &copy; / &COPY; "));
+    const user = try parse(a, "sm21", head ++ "<title>曲</title><description>　&lt;b&gt;春　の曲&lt;/b&gt;&amp;nbsp;</description><user_id>7</user_id><user_nickname>　演奏者　</user_nickname>" ++ tail);
+    try std.testing.expectEqualStrings("春　の曲", user.description);
+    try std.testing.expectEqualStrings("演奏者", user.publisher.?.name);
+    const channel = try parse(a, "sm21", head ++ "<title>曲</title><ch_id>8</ch_id><ch_name>　音楽部　</ch_name>" ++ tail);
+    try std.testing.expectEqualStrings("音楽部", channel.publisher.?.name);
 }

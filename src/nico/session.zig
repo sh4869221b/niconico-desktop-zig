@@ -90,7 +90,7 @@ pub const Cursor = struct {
     track: Track,
     index: usize = 0,
     previous_init: ?*const hls.Resource = null,
-    decoder_reset: bool = true,
+    last_discontinuity_sequence: ?u64 = null,
     window_start_ns: u64 = 0,
 
     /// The decoder can discard samples before position_ns after restarting at
@@ -104,7 +104,7 @@ pub const Cursor = struct {
         }
         self.index = low;
         self.previous_init = null;
-        self.decoder_reset = true;
+        self.last_discontinuity_sequence = null;
     }
 
     /// For a live/event playlist, call this at its target duration. The new
@@ -123,7 +123,8 @@ pub const Cursor = struct {
         if (current.segments.len < overlap) return error.PlaylistChanged;
         for (old.segments[first..], current.segments[0..overlap]) |before, after| {
             if (before.duration_ns != after.duration_ns or before.discontinuity_sequence != after.discontinuity_sequence or
-                before.gap != after.gap or !std.meta.eql(before.resource.range, after.resource.range)) return error.PlaylistChanged;
+                before.gap != after.gap or !std.mem.eql(u8, before.resource.url, after.resource.url) or
+                !std.meta.eql(before.resource.range, after.resource.range)) return error.PlaylistChanged;
         }
         const new_start = std.math.add(u64, self.window_start_ns, self.track.offsets_ns[first]) catch return error.InvalidPlaylist;
         _ = std.math.add(u64, new_start, fresh.durationNs()) catch return error.InvalidPlaylist;
@@ -131,7 +132,7 @@ pub const Cursor = struct {
         // Map identities belong to different arenas. Re-send the init section
         // without resetting the decoder when the consumed timeline overlaps.
         self.previous_init = null;
-        self.decoder_reset = self.decoder_reset or self.index < first;
+        if (self.index < first) self.last_discontinuity_sequence = null;
         self.index = index;
         self.track = fresh;
         self.window_start_ns = new_start;
@@ -145,13 +146,13 @@ pub const Cursor = struct {
         var result: Chunk = .{
             .position_ns = self.window_start_ns + self.track.offsets_ns[self.index],
             .duration_ns = segment.duration_ns,
-            .discontinuity = self.decoder_reset or segment.discontinuity,
+            .discontinuity = segment.discontinuity or self.last_discontinuity_sequence != segment.discontinuity_sequence,
             .gap = segment.gap,
             .init_bytes = null,
             .bytes = "",
         };
         if (segment.gap) {
-            self.decoder_reset = true;
+            self.last_discontinuity_sequence = null;
         } else {
             if (segment.init) |map| {
                 if (result.discontinuity or map != self.previous_init) {
@@ -160,7 +161,7 @@ pub const Cursor = struct {
             }
             result.bytes = try hls.readSegment(arena, client, segment, delivery_cookie, max_bytes);
             self.previous_init = segment.init;
-            self.decoder_reset = false;
+            self.last_discontinuity_sequence = segment.discontinuity_sequence;
         }
         self.index += 1;
         return result;
@@ -231,10 +232,19 @@ test "live refresh advances by media sequence and preserves absolute clock and c
     const chunk = (try cursor.next(arena, &fixture, "fixture", 256)).?;
     try std.testing.expectEqual(3000000000, chunk.position_ns);
     try std.testing.expect(std.mem.endsWith(u8, chunk.bytes, "/6"));
+    fixture.manifest = prefix ++ "#EXT-X-MEDIA-SEQUENCE:6\n#EXTINF:2,\nreplacement\n";
+    try std.testing.expectError(error.PlaylistChanged, cursor.refresh(arena, &fixture, "fixture"));
+    try std.testing.expectEqual(2, cursor.index);
     fixture.manifest = other;
     try std.testing.expectError(error.MediaWindowExpired, cursor.refresh(arena, &fixture, "fixture"));
     try std.testing.expectEqual(5, cursor.track.media.media_sequence);
-    fixture.manifest = next ++ "#EXT-X-ENDLIST\n";
+    // The discontinuity tag has left the window before this client reloads it.
+    fixture.manifest = prefix ++ "#EXT-X-MEDIA-SEQUENCE:7\n#EXT-X-DISCONTINUITY-SEQUENCE:1\n" ++
+        "#EXTINF:1,\n7\n#EXTINF:1,\n8\n#EXT-X-ENDLIST\n";
     try std.testing.expect(try cursor.refresh(arena, &fixture, "fixture"));
+    const resumed = (try cursor.next(arena, &fixture, "fixture", 256)).?;
+    try std.testing.expect(resumed.discontinuity);
+    try std.testing.expectEqual(5000000000, resumed.position_ns);
+    try std.testing.expect(!(try cursor.next(arena, &fixture, "fixture", 256)).?.discontinuity);
     try std.testing.expect(!try cursor.refresh(arena, &fixture, "fixture"));
 }

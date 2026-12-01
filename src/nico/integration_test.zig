@@ -34,7 +34,10 @@ pub const Fixture = struct {
             if (std.mem.eql(u8, path, "/v2/search/video")) {
                 try std.testing.expect(header(req, "X-Access-Right-Key") == null);
                 try std.testing.expect(std.mem.indexOf(u8, req.url, "tag=%E7%8C%AB") != null);
-                return .{ .status = 200, .body = "{\"meta\":{\"status\":200},\"data\":{\"items\":[{\"id\":\"sm101\",\"title\":\"自作動画\",\"tags\":[\"猫\"]}],\"totalCount\":1}}" };
+                return .{ .status = 200, .body =
+                \\{"meta":{"status":200},"data":{"items":[{"id":"sm101","title":"自作動画","tags":["猫"],
+                \\"count":{"like":0,"mylist":3},"registeredAt":"2025-02-01T03:00:00Z","lastCommentTime":"2025-02-02T03:00:00Z"}],"totalCount":1}}
+                };
             }
             if (std.mem.eql(u8, path, "/v2/mylists/20")) {
                 try std.testing.expectEqual(.GET, req.method);

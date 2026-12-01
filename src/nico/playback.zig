@@ -153,17 +153,10 @@ fn publisher(arena: Allocator, item: Json, kind: @FieldType(Publisher, "kind")) 
     const raw_id = try c.idString(arena, c.field(item, "id"));
     const id = if (kind == .channel) std.mem.cutPrefix(u8, raw_id, "ch") orelse raw_id else raw_id;
     const limit: usize = if (kind == .channel) 12 else 9;
-    const name = std.mem.trim(u8, c.string(c.field(item, "name")), " \t\r\n");
-    const label = if (name.len == 0) std.mem.trim(u8, c.string(c.field(item, "nickname")), " \t\r\n") else name;
+    const name = c.trimSpace(c.string(c.field(item, "name")));
+    const label = if (name.len == 0) c.trimSpace(c.string(c.field(item, "nickname"))) else name;
     if (label.len == 0 and !c.digits(id, limit)) return null;
     return .{ .kind = kind, .name = label, .id = if (c.digits(id, limit)) id else "" };
-}
-
-fn unicodeSpace(cp: u21) bool {
-    return switch (cp) {
-        9...13, 0x20, 0x85, 0xa0, 0x1680, 0x2000...0x200a, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000 => true,
-        else => false,
-    };
 }
 
 fn control(cp: u21) bool {
@@ -179,7 +172,7 @@ fn validTag(name: Text) bool {
     while (it.nextCodepoint()) |cp| {
         count += 1;
         if (count > 500 or control(cp)) return false;
-        visible = visible or !unicodeSpace(cp);
+        visible = visible or !c.isSpace(cp);
     }
     return visible;
 }
@@ -304,9 +297,9 @@ pub fn formatComment(arena: Allocator, raw: Text, mode: CommentView) !Text {
         const newline = part[0] == '\n';
         if (count == max_chars or (newline and lines == max_lines)) {
             if (mode == .list) {
-                if (!visible and unicodeSpace(cp)) {
+                if (!visible and c.isSpace(cp)) {
                     while (it.nextCodepoint()) |tail| {
-                        if (!unicodeSpace(tail) and !control(tail)) break;
+                        if (!c.isSpace(tail) and !control(tail)) break;
                     } else return "";
                 }
                 text.shrinkRetainingCapacity(std.mem.trimEnd(u8, text.items, "\n").len);
@@ -316,7 +309,7 @@ pub fn formatComment(arena: Allocator, raw: Text, mode: CommentView) !Text {
             break;
         }
         if (newline) lines += 1;
-        visible = visible or !unicodeSpace(cp);
+        visible = visible or !c.isSpace(cp);
         try text.appendSlice(arena, part);
         count += 1;
     }
@@ -512,6 +505,18 @@ test "metadata without playback, numeric watch aliases, channel ownership, empty
     try std.testing.expectError(error.CommentsUnavailable, comments(arena, &client, w));
     try std.testing.expectEqual(@as(usize, 0), client.access_calls + client.comment_calls);
     try std.testing.expectError(error.VideoMismatch, parseWatch(arena, "sm102", false, body));
+}
+
+test "guest watch falls back from blank channel and display names to the publisher nickname" {
+    var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer memory.deinit();
+    var client: FixtureClient = .{ .watch_response =
+        \\{"meta":{"status":200},"data":{"video":{"id":"sm101"},"channel":{"name":"　"},"owner":{"id":42,"name":"　","nickname":"　作者　"}}}
+    };
+    const w = try watch(memory.allocator(), &client, "sm101", 1);
+    try std.testing.expectEqual(.user, w.publisher.?.kind);
+    try std.testing.expectEqualStrings("42", w.publisher.?.id);
+    try std.testing.expectEqualStrings("作者", w.publisher.?.name);
 }
 
 test "watch and HLS refusal and malformed grants terminate the request" {

@@ -52,21 +52,20 @@ pub const Master = struct {
 
     pub fn audio(self: Master, selected: Variant, preferred_language: ?[]const u8) ?Rendition {
         const group = selected.audio_group orelse return null;
-        var first: ?Rendition = null;
-        var fallback: ?Rendition = null;
-        var automatic: ?Rendition = null;
+        var best: ?Rendition = null;
+        var best_rank: u3 = 0;
         for (self.renditions) |r| {
             if (r.kind != .audio or !mem.eql(u8, r.group, group)) continue;
-            if (first == null) first = r;
-            if (r.default and fallback == null) fallback = r;
-            if (r.autoselect and automatic == null) automatic = r;
-            if (preferred_language) |lang| {
-                if (r.language) |actual| {
-                    if (std.ascii.eqlIgnoreCase(lang, actual)) return r;
-                }
+            const language_match = preferred_language != null and r.language != null and
+                std.ascii.eqlIgnoreCase(preferred_language.?, r.language.?);
+            const preference: u3 = if (r.default) 2 else if (r.autoselect) 1 else 0;
+            const rank = if (language_match) preference + 3 else preference;
+            if (best == null or rank > best_rank) {
+                best = r;
+                best_rank = rank;
             }
         }
-        return fallback orelse automatic orelse first;
+        return best;
     }
 };
 
@@ -213,7 +212,7 @@ fn positive(comptime T: type, text: []const u8) !T {
 
 // Convert the decimal duration without a floating-point round trip. Keep
 // nanosecond precision even when many short segments are added for a seek.
-fn durationNs(text: []const u8) !u64 {
+fn parseDuration(text: []const u8) !struct { ns: u64, rounded_seconds: u64 } {
     const dot = mem.findScalar(u8, text, '.') orelse text.len;
     const whole = try number(u64, text[0..dot]);
     var fractional: u64 = 0;
@@ -230,7 +229,9 @@ fn durationNs(text: []const u8) !u64 {
     const ns = std.math.mul(u64, whole, ns_per_s) catch return error.InvalidPlaylist;
     const result = std.math.add(u64, ns, fractional) catch return error.InvalidPlaylist;
     if (result == 0) return error.InvalidPlaylist;
-    return result;
+    // TARGETDURATION rounds the source seconds directly, before sub-nanosecond precision is lost.
+    const round_up = dot < text.len and text[dot + 1] >= '5';
+    return .{ .ns = result, .rounded_seconds = whole + @intFromBool(round_up) };
 }
 
 fn variant(attrs: *const Attributes) !Variant {
@@ -238,7 +239,7 @@ fn variant(attrs: *const Attributes) !Variant {
         const width, const height = mem.cutScalar(u8, value, 'x') orelse return error.InvalidPlaylist;
         break :blk .{ .width = try positive(u32, width), .height = try positive(u32, height) };
     } else null;
-    const rate = if (attrs.get("FRAME-RATE")) |value| try durationNs(value) else null;
+    const rate = if (attrs.get("FRAME-RATE")) |value| (try parseDuration(value)).ns else null;
     return .{
         .url = "",
         .bandwidth = try positive(u64, try attrs.require("BANDWIDTH")),
@@ -411,6 +412,7 @@ const MasterBuilder = struct {
 const MediaBuilder = struct {
     segments: std.ArrayList(Segment) = .empty,
     target_duration: ?u32 = null,
+    longest_rounded_seconds: u64 = 0,
     media_sequence: ?u64 = null,
     discontinuity_sequence: ?u64 = null,
     discontinuities: u64 = 0,
@@ -447,7 +449,9 @@ const MediaBuilder = struct {
             .inf => {
                 if (self.duration_ns != null) return error.InvalidPlaylist;
                 const comma = mem.findScalar(u8, value, ',') orelse value.len;
-                self.duration_ns = try durationNs(value[0..comma]);
+                const duration = try parseDuration(value[0..comma]);
+                self.duration_ns = duration.ns;
+                self.longest_rounded_seconds = @max(self.longest_rounded_seconds, duration.rounded_seconds);
                 self.title = if (comma < value.len) value[comma + 1 ..] else "";
             },
             .byte_range => {
@@ -516,8 +520,7 @@ const MediaBuilder = struct {
     fn finish(self: *MediaBuilder) !Playlist {
         const target = self.target_duration orelse return error.InvalidPlaylist;
         if (self.duration_ns != null or self.range != null or self.discontinuity or self.gap) return error.InvalidPlaylist;
-        const target_ns: u64 = @as(u64, target) * ns_per_s;
-        for (self.segments.items) |s| if (s.duration_ns >= target_ns + ns_per_s / 2) return error.InvalidPlaylist;
+        if (self.longest_rounded_seconds > target) return error.InvalidPlaylist;
         return .{ .media = .{
             .segments = self.segments.items,
             .target_duration_s = target,
@@ -542,7 +545,9 @@ fn parseOwned(arena: Allocator, url: []const u8, body: []const u8) !Playlist {
     var version_seen = false;
     while (lines.next()) |raw| {
         const line = mem.cutSuffix(u8, raw, "\r") orelse raw;
-        for (line) |c| if (c < 0x20 or c == 0x7f) return error.InvalidPlaylist;
+        // In validated UTF-8, U+0080 through U+009F have the byte sequence C2 80..9F.
+        for (line, 0..) |c, i| if (c < 0x20 or c == 0x7f or (c == 0xc2 and line[i + 1] <= 0x9f))
+            return error.InvalidPlaylist;
         if (line.len == 0) continue;
         if (line[0] != '#') {
             if (kind == .master) {
@@ -640,8 +645,10 @@ test "master selects a bitrate and a rendition within its own audio group" {
     const source =
         \\#EXTM3U
         \\#EXT-X-VERSION:7
+        \\#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="main",NAME="日本語, 解説",LANGUAGE="ja",URI="/sound/description"
         \\#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="main",NAME="日本語, Stereo",LANGUAGE="ja",DEFAULT=YES,AUTOSELECT=YES,URI="/sound/ja?x=1"
-        \\#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="main",NAME="English",LANGUAGE="en",URI="../sound/en"
+        \\#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="main",NAME="English commentary",LANGUAGE="en",URI="/sound/commentary"
+        \\#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="main",NAME="English",LANGUAGE="en",AUTOSELECT=YES,URI="../sound/en"
         \\#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="other",NAME="alternate",LANGUAGE="de",URI="/sound/de"
         \\#EXT-X-I-FRAME-STREAM-INF:BANDWIDTH=1,URI="trick.m3u8"
         \\#EXT-X-STREAM-INF:BANDWIDTH=200,AVERAGE-BANDWIDTH=180,RESOLUTION=640x360,FRAME-RATE=23.976,CODECS="avc1.4d401e,mp4a.40.2",AUDIO="main"
@@ -661,10 +668,21 @@ test "master selects a bitrate and a rendition within its own audio group" {
     try std.testing.expectEqualStrings("avc1.4d401e,mp4a.40.2", selected.codecs);
     try std.testing.expectEqualStrings("https://delivery.domand.nicovideo.jp/demo/levels/normal?scope=video%2B1", selected.url);
     try std.testing.expectEqualStrings("https://delivery.domand.nicovideo.jp/sound/en", m.audio(selected, "EN").?.url.?);
+    try std.testing.expectEqualStrings("日本語, Stereo", m.audio(selected, "ja").?.name);
     try std.testing.expectEqualStrings("日本語, Stereo", m.audio(selected, "de").?.name);
     try std.testing.expectEqual(@as(u64, 450), m.select(null).bandwidth);
     try std.testing.expectEqual(@as(u64, 90), m.select(5).bandwidth);
     try std.testing.expectEqual(null, m.audio(m.select(null), null));
+}
+
+test "target duration rounds source seconds independently of nanosecond storage" {
+    var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const header = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:1\n";
+    const accepted = try parse(arena, fixture_base, header ++ "#EXTINF:1.4999999999,\nclip\n");
+    try std.testing.expectEqual(1_500_000_000, accepted.media.segments[0].duration_ns);
+    try std.testing.expectError(error.InvalidPlaylist, parse(arena, fixture_base, header ++ "#EXTINF:1.5000000000,\nclip\n"));
 }
 
 test "ranges, map encryption, sequence, and discontinuities follow each segment" {
@@ -770,11 +788,13 @@ test "malformed manifests cannot yield partial playable resources" {
         "#EXT-X-TARGETDURATION:3\n#EXTINF:2,",
         "#EXT-X-TARGETDURATION:3\nseg",
         "#EXT-X-TARGETDURATION:3\n#EXTINF:NaN,\nx",
+        "#EXT-X-TARGETDURATION:3\n#EXTINF:1,A\u{85}B\nx",
         "#EXT-X-TARGETDURATION:3\n#EXTINF:4,\nx",
         "#EXT-X-TARGETDURATION:3\n#EXTINF:1,\n#EXT-X-BYTERANGE:2\nx",
         "#EXT-X-TARGETDURATION:3\n#EXTINF:1,\n#EXT-X-BYTERANGE:2@18446744073709551615\nx",
         "#EXT-X-TARGETDURATION:3\n#EXTINF:1,\n#EXT-X-BYTERANGE:2@1\nx\n#EXTINF:1,\n#EXT-X-BYTERANGE:2\ny",
         "#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:18446744073709551615\n#EXTINF:1,\nx\n#EXTINF:1,\ny",
+        "#EXT-X-TARGETDURATION:1\n#EXT-X-DISCONTINUITY-SEQUENCE:18446744073709551615\n#EXT-X-DISCONTINUITY\n#EXTINF:1,\nx",
         "#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nx\n#EXT-X-MEDIA-SEQUENCE:5",
     }) |tags_and_url| {
         const text = try a.print("#EXTM3U\n{s}", .{tags_and_url});
@@ -783,7 +803,7 @@ test "malformed manifests cannot yield partial playable resources" {
     try std.testing.expectError(error.InvalidPlaylist, parse(a, fixture_base, "#EXTM3UX\n"));
     try std.testing.expectError(error.InvalidPlaylist, parse(a, fixture_base, "#EXTM3U\r\r\n#EXT-X-TARGETDURATION:2"));
     try std.testing.expectError(error.ResponseTooLarge, parse(a, fixture_base, try a.alloc(u8, manifest_limit + 1)));
-    const live = (try parse(a, fixture_base, "#EXTM3U\r\n#EXT-X-TARGETDURATION:3\r\n")).media;
+    const live = (try parse(a, fixture_base, "#EXTM3U\r\n#Live\u{a0}event\r\n#EXT-X-TARGETDURATION:3\r\n")).media;
     try std.testing.expect(!live.ended and live.segments.len == 0);
 }
 

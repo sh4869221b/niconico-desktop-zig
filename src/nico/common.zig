@@ -9,6 +9,26 @@ pub fn digits(s: []const u8, max_len: usize) bool {
     return true;
 }
 
+pub fn isSpace(cp: u21) bool {
+    return switch (cp) {
+        ' ', 9...13, 0x85, 0xa0, 0x1680, 0x2000...0x200a, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000 => true,
+        else => false,
+    };
+}
+
+pub fn trimSpace(value: []const u8) []const u8 {
+    const view = std.unicode.Utf8View.init(value) catch return "";
+    var it = view.iterator();
+    var start: ?usize = null;
+    var end: usize = 0;
+    while (it.nextCodepointSlice()) |bytes| {
+        if (isSpace(std.unicode.utf8Decode(bytes) catch unreachable)) continue;
+        if (start == null) start = it.i - bytes.len;
+        end = it.i;
+    }
+    return value[start orelse 0 .. end];
+}
+
 pub fn validVideoId(id: []const u8) bool {
     for ([_][]const u8{ "sm", "nm", "so" }) |prefix| {
         if (std.mem.cutPrefix(u8, id, prefix)) |number| return digits(number, 20);
@@ -21,10 +41,17 @@ pub fn encode(arena: std.mem.Allocator, value: []const u8) ![]const u8 {
     return arena.print("{f}", .{std.fmt.alt(escaped, .formatEscaped)});
 }
 
-/// Limit nesting before the resulting values can be used with recursive consumers.
-/// Full syntax and UTF-8 validation are handled by std.json.
+/// The guest comment service can supply up to 15,000 displayed comments with
+/// nested metadata. Catalog pages have a smaller limit for their response shape.
 pub fn json(arena: std.mem.Allocator, bytes: []const u8) !Json {
+    return jsonWithStructureLimit(arena, bytes, 1024 * 1024);
+}
+
+/// Bound the number of containers and field/element separators before std.json
+/// allocates its value tree. Punctuation in string data has no structural cost.
+pub fn jsonWithStructureLimit(arena: std.mem.Allocator, bytes: []const u8, structural_limit: usize) !Json {
     if (bytes.len > 8 * 1024 * 1024) return error.ResponseTooLarge;
+    var structural_tokens: usize = 0;
     var nesting: usize = 0;
     var quoted = false;
     var escaped = false;
@@ -37,9 +64,12 @@ pub fn json(arena: std.mem.Allocator, bytes: []const u8) !Json {
             } else if (c == '"') {
                 quoted = false;
             }
-        } else switch (c) {
+            continue;
+        }
+        switch (c) {
             '"' => quoted = true,
             '{', '[' => {
+                structural_tokens += 1;
                 nesting += 1;
                 if (nesting > 64) return error.InvalidResponse;
             },
@@ -47,8 +77,10 @@ pub fn json(arena: std.mem.Allocator, bytes: []const u8) !Json {
                 if (nesting == 0) return error.InvalidResponse;
                 nesting -= 1;
             },
+            ':', ',' => structural_tokens += 1,
             else => {},
         }
+        if (structural_tokens > structural_limit) return error.ResponseTooLarge;
     }
     return std.json.parseFromSliceLeaky(Json, arena, bytes, .{
         .duplicate_field_behavior = .@"error",
@@ -219,4 +251,16 @@ test "strict JSON status, size and depth contract" {
     try std.testing.expectError(error.RateLimited, envelope(try json(arena, "{\"meta\":{\"status\":429}}")));
     try std.testing.expectEqualStrings("%E7%8C%AB%20%26%2B", try encode(arena, "猫 &+"));
     try std.testing.expectEqualStrings("18446744073709551615", try idString(arena, try json(arena, "18446744073709551615")));
+}
+
+test "structural limits are checked before allocations and exclude quoted punctuation" {
+    const body =
+        \\{"items":[0,1],"label":"[,\"{:} ]"}
+    ;
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    // Two containers, two fields, one array separator, one object separator.
+    const object = try jsonWithStructureLimit(storage.allocator(), body, 6);
+    try std.testing.expectEqual(2, list(field(object, "items")).?.len);
+    try std.testing.expectError(error.ResponseTooLarge, jsonWithStructureLimit(std.testing.failing_allocator, body, 5));
 }

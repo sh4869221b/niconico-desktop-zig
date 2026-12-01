@@ -6,6 +6,7 @@ const details = @import("details.zig");
 
 const Allocator = std.mem.Allocator;
 const Json = common.Json;
+const trim = common.trimSpace;
 const api = "https://nvapi.nicovideo.jp";
 const home = "https://www.nicovideo.jp/";
 const snapshot = "https://snapshot.search.nicovideo.jp/api/v2/snapshot/video/contents/search";
@@ -156,24 +157,6 @@ fn stringField(value: Json, key: []const u8) []const u8 {
 fn countField(value: Json, key: []const u8) ?u64 {
     return common.natural(common.field(value, key));
 }
-fn space(cp: u21) bool {
-    return switch (cp) {
-        ' ', 9...13, 0x85, 0xa0, 0x1680, 0x2000...0x200a, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000 => true,
-        else => false,
-    };
-}
-fn trim(value: []const u8) []const u8 {
-    const view = std.unicode.Utf8View.init(value) catch return "";
-    var it = view.iterator();
-    var start: ?usize = null;
-    var end: usize = 0;
-    while (it.nextCodepointSlice()) |bytes| {
-        if (space(std.unicode.utf8Decode(bytes) catch unreachable)) continue;
-        if (start == null) start = it.i - bytes.len;
-        end = it.i;
-    }
-    return value[start orelse 0 .. end];
-}
 fn validTerm(term: []const u8) bool {
     if (term.len == 0 or term.len > 2000 or equal(term, ".") or equal(term, "..")) return false;
     const view = std.unicode.Utf8View.init(term) catch return false;
@@ -183,7 +166,7 @@ fn validTerm(term: []const u8) bool {
     while (it.nextCodepoint()) |cp| {
         count += 1;
         if (count > 500 or cp < 32 or (cp >= 0x7f and cp <= 0x9f)) return false;
-        visible = visible or !space(cp);
+        visible = visible or !common.isSpace(cp);
     }
     return visible;
 }
@@ -242,7 +225,8 @@ pub fn listingUrl(arena: Allocator, query: Listing) ![]const u8 {
 
 fn responseJson(arena: Allocator, body: []const u8) !Json {
     if (body.len > 4 * 1024 * 1024) return error.ResponseTooLarge;
-    return common.json(arena, body);
+    // A catalog page has at most 100 rows. Allow room for nested row metadata.
+    return common.jsonWithStructureLimit(arena, body, 64 * 1024);
 }
 fn dataOf(root: Json) !Json {
     const data = try common.envelope(root);
@@ -403,6 +387,7 @@ fn parseSearch(arena: Allocator, bytes: []const u8, query: Search, source: Sourc
     try checkFields(if (from_index) common.field(root, "meta") else data, .count, &.{"totalCount"});
     if (!from_index) try checkFields(data, .boolean, &.{"hasNext"});
     const rows = common.list(if (from_index) data else common.field(data, "items")) orelse return error.InvalidResponse;
+    if (rows.len > search_page_size) return error.ResponseTooLarge;
     const items = try arena.alloc(Card, rows.len);
     for (rows, items) |row, *item| item.* = try videoCard(arena, row, "", from_index);
     const total = countField(if (from_index) common.field(root, "meta") else data, "totalCount");
@@ -523,6 +508,7 @@ fn parseListing(arena: Allocator, bytes: []const u8, query: Listing, signed: boo
         return error.InvalidResponse;
     };
     const limit = query.kind.pageSize();
+    if (rows.len > limit) return error.ResponseTooLarge;
     const has_next = common.flag(common.field(contents, "hasNext"));
     const total = countField(contents, if (query.kind == .mylist or query.kind == .own_mylist) "totalItemCount" else "totalCount");
     const more = has_next orelse if (total) |n| @as(u64, query.page) * limit < n else query.kind.isSeries() and rows.len >= limit;
@@ -755,6 +741,8 @@ fn within(comptime T: type, io: std.Io, timeout_ms: u32, comptime operation: any
 fn scanCollection(arena: Allocator, temporary: Allocator, io: std.Io, client: anytype, query: Listing, term: []const u8, options: FilterOptions) !Page {
     var work = std.heap.ArenaAllocator.init(temporary);
     defer work.deinit();
+    var id_storage = std.heap.ArenaAllocator.init(temporary);
+    defer id_storage.deinit();
     var identities = std.StringHashMapUnmanaged(void).empty;
     defer identities.deinit(temporary);
     var result: ?Page = null;
@@ -792,7 +780,7 @@ fn scanCollection(arena: Allocator, temporary: Allocator, io: std.Io, client: an
             if (query.kind == .user_videos and !std.ascii.isDigit(item.id[0])) {
                 const key = try identities.getOrPut(temporary, item.id);
                 if (key.found_existing) return error.IncompleteCollection;
-                key.key_ptr.* = try arena.dupe(u8, item.id);
+                key.key_ptr.* = try id_storage.allocator().dupe(u8, item.id);
             }
             if (try @import("unicode.zig").containsFold(work.allocator(), item.title, term)) try matches.append(arena, try copyCard(arena, item));
         }
@@ -1216,4 +1204,56 @@ test "card retains a display name without an ID and rejects invalid calendar tim
     try std.testing.expectEqualStrings(home ++ "user/54/video", page.publisher.?.url);
     try std.testing.expectEqualStrings("", page.items[0].posted_at);
     try std.testing.expectEqualStrings("2024-02-29T00:00:00Z", page.items[0].last_comment_at);
+}
+
+test "catalog pages reject excess server rows before constructing cards" {
+    var pool = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    for ([_]struct { prefix: []const u8, suffix: []const u8, limit: usize }{
+        .{ .prefix = "{\"meta\":{\"status\":200},\"data\":{\"items\":[", .suffix = "]}}", .limit = search_page_size },
+        .{ .prefix = "{\"meta\":{\"status\":200},\"data\":[", .suffix = "]}", .limit = search_page_size },
+        .{ .prefix = "{\"meta\":{\"status\":200},\"data\":{\"mylists\":[", .suffix = "]}}", .limit = ListingKind.user_mylists.pageSize() },
+        .{ .prefix = "{\"meta\":{\"status\":200},\"data\":{\"items\":[", .suffix = "]}}", .limit = ListingKind.user_videos.pageSize() },
+    }, 0..) |tc, i| {
+        for ([_]usize{ tc.limit, tc.limit + 1 }) |count| {
+            var body: std.Io.Writer.Allocating = .init(a);
+            try body.writer.writeAll(tc.prefix);
+            try body.writer.splatBytesAll("{},", count - 1);
+            try body.writer.writeAll("{}");
+            try body.writer.writeAll(tc.suffix);
+            const page = switch (i) {
+                0 => parseSearch(a, body.written(), .{ .term = "夏" }, .public),
+                1 => parseSearch(a, body.written(), .{ .term = "夏" }, .snapshot),
+                else => parseListing(a, body.written(), .{ .kind = if (i == 2) .user_mylists else .user_videos, .id = "7" }, false),
+            };
+            if (count == tc.limit) {
+                try std.testing.expectEqual(count, (try page).raw_count);
+            } else {
+                try std.testing.expectError(error.ResponseTooLarge, page);
+                if (i == 0) {
+                    var client: FixtureClient = .{ .exchanges = &.{.{ .path = search_endpoint, .response = body.written() }} };
+                    try std.testing.expectError(error.ResponseTooLarge, search(a, &client, .{ .term = "夏", .sort = .views }));
+                    try std.testing.expectEqual(1, client.next);
+                }
+            }
+        }
+    }
+}
+
+test "nonmatching upload identities live only for the duration of a collection scan" {
+    var body: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer body.deinit();
+    try body.writer.writeAll("{\"meta\":{\"status\":200},\"data\":{\"totalCount\":100,\"items\":[");
+    for (0..100) |i| {
+        if (i != 0) try body.writer.writeByte(',');
+        try body.writer.print("{{\"essential\":{{\"id\":\"sm{d}\",\"title\":\"夏\"}}}}", .{10_000_000 + i});
+    }
+    try body.writer.writeAll("]}}");
+    var client: FixtureClient = .{ .exchanges = &.{.{ .path = api ++ "/v3/users/6/videos?", .response = body.written() }} };
+    var storage: [256]u8 = undefined;
+    var output = std.heap.FixedBufferAllocator.init(&storage);
+    const result = try filterCollection(output.allocator(), std.testing.allocator, std.testing.io, &client, .{ .kind = .user_videos, .id = "6" }, "春", .{});
+    try std.testing.expectEqual(0, result.items.len);
+    try std.testing.expectEqual(100, result.raw_count);
 }

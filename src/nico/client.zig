@@ -67,16 +67,8 @@ pub const Client = struct {
             .capture_delivery_cookie = true,
         });
         try common.status(response.status);
-        var bid: ?[]const u8 = null;
         const now = std.Io.Clock.real.now(self.io).toSeconds();
-        for (response.set_cookies) |line| {
-            var attributes = std.mem.splitScalar(u8, line, ';');
-            const pair = std.mem.trim(u8, attributes.first(), " \t");
-            if (std.mem.cutPrefix(u8, pair, "domand_bid=")) |value| {
-                bid = if (validDeliveryCookie(value) and deliveryScope(attributes, now)) value else null;
-            }
-        }
-        return .{ .body = response.body, .delivery_cookie = bid };
+        return .{ .body = response.body, .delivery_cookie = deliveryCookie(response.set_cookies, now) };
     }
 
     pub fn threads(self: Client, arena: std.mem.Allocator, url: []const u8, payload: []const u8) ![]const u8 {
@@ -231,13 +223,31 @@ fn rangeMatches(content_range: []const u8, r: common.ByteRange) bool {
     return common.digits(bounds[1], 20) and (std.fmt.parseInt(u64, bounds[1], 10) catch return false) > last;
 }
 
-fn deliveryScope(input: std.mem.SplitIterator(u8, .scalar), now: i64) bool {
+fn deliveryCookie(lines: []const []const u8, now: i64) ?[]const u8 {
+    var bid: ?[]const u8 = null;
+    for (lines) |line| {
+        var attributes = std.mem.splitScalar(u8, line, ';');
+        const pair = std.mem.trim(u8, attributes.first(), " \t");
+        const raw = std.mem.cutPrefix(u8, pair, "domand_bid=") orelse continue;
+        const value = if (raw.len >= 2 and raw[0] == '"' and raw[raw.len - 1] == '"') raw[1 .. raw.len - 1] else raw;
+        switch (deliveryScope(attributes, now)) {
+            .other_scope => {},
+            .clear => bid = null,
+            .grant => bid = if (validDeliveryCookie(value)) value else null,
+        }
+    }
+    return bid;
+}
+
+const CookieAction = enum { other_scope, clear, grant };
+
+fn deliveryScope(input: std.mem.SplitIterator(u8, .scalar), now: i64) CookieAction {
     var attributes = input;
     var domain: []const u8 = "";
     var path: []const u8 = "";
     var secure = false;
-    var expires: ?i64 = null;
-    var max_age: ?i64 = null;
+    var expires: ?[]const u8 = null;
+    var max_age: ?[]const u8 = null;
     while (attributes.next()) |raw| {
         const attr = std.mem.trim(u8, raw, " \t");
         const pair = std.mem.cutScalar(u8, attr, '=') orelse {
@@ -249,16 +259,24 @@ fn deliveryScope(input: std.mem.SplitIterator(u8, .scalar), now: i64) bool {
         } else if (std.ascii.eqlIgnoreCase(pair[0], "Path")) {
             path = pair[1];
         } else if (std.ascii.eqlIgnoreCase(pair[0], "Max-Age")) {
-            max_age = std.fmt.parseInt(i64, pair[1], 10) catch return false;
+            max_age = pair[1];
         } else if (std.ascii.eqlIgnoreCase(pair[0], "Expires")) {
-            expires = cookieTimestamp(pair[1]) orelse return false;
+            expires = pair[1];
         }
     }
     // nvapi issued this cookie. Only its parent domain also covers delivery.
     // The default cookie path of the access POST does not cover media requests.
-    if (!secure or !std.ascii.eqlIgnoreCase(domain, "nicovideo.jp") or !std.mem.eql(u8, path, "/")) return false;
-    if (max_age) |age| return age > 0;
-    return expires == null or expires.? > now;
+    if (!std.ascii.eqlIgnoreCase(domain, "nicovideo.jp") or !std.mem.eql(u8, path, "/")) return .other_scope;
+    if (!secure) return .clear;
+    if (max_age) |text| {
+        const age = std.fmt.parseInt(i64, text, 10) catch return .clear;
+        return if (age > 0) .grant else .clear;
+    }
+    if (expires) |text| {
+        const end = cookieTimestamp(text) orelse return .clear;
+        if (end <= now) return .clear;
+    }
+    return .grant;
 }
 
 fn cookieTimestamp(text: []const u8) ?i64 {
@@ -317,11 +335,24 @@ test "only a valid server-granted cross-subdomain playback cookie is accepted" {
     for ([_][]const u8{
         "domain=.nicovideo.jp; Path=/; Secure; HttpOnly",
         "domain=nicovideo.jp; Path=/; Secure; Expires=Sun, 06 Nov 1994 08:49:37 GMT; Max-Age=30",
-    }) |s| try std.testing.expect(deliveryScope(std.mem.splitScalar(u8, s, ';'), now));
+        "domain=nicovideo.jp; Path=/; Secure; Expires=unknown; Max-Age=30",
+    }) |s| try std.testing.expect(deliveryScope(std.mem.splitScalar(u8, s, ';'), now) == .grant);
     for ([_][]const u8{
         "domain=.nicovideo.jp; Path=/", "domain=.jp; Path=/; Secure",                      "domain=nvapi.nicovideo.jp; Path=/; Secure",
         "domain=.nicovideo.jp; Secure", "domain=.nicovideo.jp; Path=/; Secure; Max-Age=0", "domain=.nicovideo.jp; Path=/; Secure; Expires=Sun, 06 Nov 1994 08:49:37 GMT",
-    }) |s| try std.testing.expect(!deliveryScope(std.mem.splitScalar(u8, s, ';'), now));
+    }) |s| try std.testing.expect(deliveryScope(std.mem.splitScalar(u8, s, ';'), now) != .grant);
+}
+
+test "only updates for the delivery cookie's domain and path replace its grant" {
+    const issued = "domand_bid=sample; Domain=.nicovideo.jp; Path=/; Secure";
+    const host_only = "domand_bid=other; Path=/; Secure";
+    const path_only = "domand_bid=; Domain=.nicovideo.jp; Path=/account; Secure; Max-Age=0";
+    const expired = "domand_bid=; Domain=.nicovideo.jp; Path=/; Secure; Max-Age=0";
+    const quoted = "domand_bid=\"replacement\"; Domain=.nicovideo.jp; Path=/; Secure";
+    try std.testing.expectEqualStrings("sample", deliveryCookie(&.{ issued, host_only, path_only }, 0).?);
+    try std.testing.expectEqual(null, deliveryCookie(&.{ issued, expired, host_only }, 0));
+    try std.testing.expectEqualStrings("sample", deliveryCookie(&.{ expired, host_only, issued }, 0).?);
+    try std.testing.expectEqualStrings("replacement", deliveryCookie(&.{ issued, quoted }, 0).?);
 }
 
 test "byte range ownership and total size" {
