@@ -53,8 +53,19 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or $result -cne 'Media interface self-test passed.') {
             throw 'The release executable failed its media interface check.'
           }
+          $help = & $exe nico --help
+          if ($LASTEXITCODE -ne 0 -or -not ($help -match '^nico search ')) {
+            throw 'The release executable failed to list guest commands.'
+          }
           $zip = 'NiconicoDesktopZig-win-x64.zip'
-          Compress-Archive -LiteralPath $exe -DestinationPath $zip
+          Compress-Archive -LiteralPath $exe, 'zig-out/licenses' -DestinationPath $zip
+          $unpacked = Join-Path $env:RUNNER_TEMP 'verified-distribution'
+          Expand-Archive -LiteralPath $zip -DestinationPath $unpacked
+          $notice = Join-Path $unpacked 'licenses/Unicode-3.0.txt'
+          $sourceHash = (Get-FileHash 'src/nico/UNICODE-LICENSE.txt' -Algorithm SHA256).Hash
+          $noticeHash = (Get-FileHash -LiteralPath $notice -Algorithm SHA256).Hash
+          if ($noticeHash -ne $sourceHash) { throw 'The ZIP contains a different Unicode notice.' }
+          Write-Output "Verified licenses/Unicode-3.0.txt SHA-256 $($noticeHash.ToLowerInvariant())"
           $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  $zip" | Set-Content SHA256SUMS.txt -Encoding ascii
 
