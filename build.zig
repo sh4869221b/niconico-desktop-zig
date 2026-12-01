@@ -28,16 +28,27 @@ pub fn build(b: *std.Build) void {
 
     const exe = b.addExecutable(.{ .name = "NiconicoDesktopZig", .root_module = app });
     b.installArtifact(exe);
+    b.installFile("src/nico/UNICODE-LICENSE.txt", "licenses/Unicode-3.0.txt");
 
     const run = b.addRunArtifact(exe);
     run.addPassthruArgs();
     b.step("run", "Run Niconico Desktop Zig").dependOn(&run.step);
 
     const tests = b.addRunArtifact(b.addTest(.{ .root_module = core }));
+    const service_tests = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/nico/cli.zig"),
+        .target = target,
+        .optimize = optimize,
+    }) }));
     const smoke = b.addRunArtifact(exe);
     smoke.addArg("--self-test");
     smoke.expectStdOutEqual("Media interface self-test passed.\n");
-    const test_step = b.step("test", "Test the media contract and the application entry point");
+    const guest_help = b.addRunArtifact(exe);
+    guest_help.addArgs(&.{ "nico", "--help" });
+    guest_help.expectStdOutMatch("nico search");
+    const test_step = b.step("test", "Test the media contract, guest service and application entry points");
     test_step.dependOn(&tests.step);
+    test_step.dependOn(&service_tests.step);
     test_step.dependOn(&smoke.step);
+    test_step.dependOn(&guest_help.step);
 }

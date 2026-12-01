@@ -1,6 +1,6 @@
 # Niconico Desktop Zig
 
-Windows 10/11 x64 向けの非公式ニコニコデスクトップクライアントを Zig で開発しています。初版で実行できるのは、デコーダーと出力側が受け渡す映像・音声データの自己診断です。検索画面、アカウント連携、動画再生は開発中です。MyGo 版との照合項目と進捗は[機能表](docs/parity.md)にあります。
+Windows 10/11 x64 向けの非公式ニコニコデスクトップクライアントを Zig で開発しています。この統合ブランチには、ゲスト向けのニコニコ連携コマンドと、映像・音声の受け渡しを調べる自己診断があります。画面での操作と実動画の再生は開発中です。[MyGo 版との機能照合](docs/parity.md)
 
 ## ビルドと自己診断
 
@@ -17,8 +17,20 @@ zig build -Doptimize=ReleaseSafe
 
 Linux でも `zig build run -- --self-test` と `zig build test` を実行できます。Windows 用にクロスビルドするコマンドは `zig build -Dtarget=x86_64-windows -Doptimize=ReleaseSafe` です。GitHub Actions の Windows ジョブは x64 の実行ファイルを実際に起動した後、ZIP と SHA-256 を成果物に格納します。
 
+## 公開データを調べる
+
+```powershell
+.\zig-out\bin\NiconicoDesktopZig.exe nico --help
+.\zig-out\bin\NiconicoDesktopZig.exe nico tag 音楽 --sort views
+.\zig-out\bin\NiconicoDesktopZig.exe nico details sm9
+```
+
+検索、投稿動画・シリーズ・公開マイリストの一覧、動画情報、コメント、配信情報をゲストで取得する入口です。`nico stream` はセグメント数や継続時間を表示します。サービスから受け取った再生用の一時情報は、その視聴要求の処理内で扱います。統合試験では合成応答から取得結果を確認しました。開発環境からの本番タグ検索は `NetworkFailure` で終了し、実サービスの応答と実動画の再生は未確認です。[コマンドと検証範囲](src/nico/README.md)
+
+アカウント連携と非公開マイリストは未対応です。このアプリ向けのクライアント登録、権限、外部ブラウザーから認可結果を受け取る方法を公式の公開資料で確認できていません。[ドワンゴの開発者向け情報](https://dwango.github.io/niconico/)
+
 ## 実装の範囲
 
 通信、コンテナの読み取り、映像・音声の復号、再生制御、画面の処理を Zig で実装します。純 Zig のライブラリを組み込めます。ウィンドウ、描画先、音声デバイス、ファイルへのアクセスには OS の API を使います。媒体のデコードを OS や外部プログラムへ委譲する実装は対象外です。[統合仕様](docs/integration.md)
 
-ソースと文書は、このリポジトリ向けに新規作成しました。初版の配布ライセンスは未指定です。
+プロジェクト独自のコードと文書の配布ライセンスは未指定です。タイトルの絞り込みに Unicode 17.0.0 の小文字変換データを使います。Windows ZIP に同梱する通知はこちらです。[Unicode License v3](src/nico/UNICODE-LICENSE.txt)
