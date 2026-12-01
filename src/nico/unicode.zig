@@ -275,12 +275,17 @@ const ranges = [_]Range{
     span(0x1e900, 0x1e921, 34, 1),
 };
 
-// Unicode Character Database copyright © 2025 Unicode, Inc.
+// Unicode Character Database 17.0.0
+// © 2025 Unicode®, Inc.
+// https://www.unicode.org/Public/17.0.0/ucd/UnicodeData.txt
+// https://www.unicode.org/Public/17.0.0/ucd/ReadMe.txt
+// https://www.unicode.org/license.txt
+//
 // UNICODE LICENSE V3
 //
 // COPYRIGHT AND PERMISSION NOTICE
 //
-// Copyright © 2001-2024 Unicode, Inc.
+// Copyright © 1991-2026 Unicode, Inc.
 //
 // NOTICE TO USER: Carefully read the following legal agreement. BY
 // DOWNLOADING, INSTALLING, COPYING OR OTHERWISE USING DATA FILES, AND/OR
