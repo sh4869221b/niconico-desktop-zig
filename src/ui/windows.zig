@@ -1246,7 +1246,8 @@ fn preTranslate(app: *App, m: *win.Msg, is_player: bool) bool {
     const focus = win.GetFocus();
     if (is_player) {
         const in_list = m.hwnd == child(h, .comments);
-        if (in_list and (m.message == 0x201 or m.message == 0x204 or m.message == 0x20a or
+        const scrollbar_press = m.message == 0x00a1 and m.wp == 7; // WM_NCLBUTTONDOWN on HTVSCROLL
+        if (in_list and (scrollbar_press or m.message == 0x201 or m.message == 0x204 or m.message == 0x20a or
             (down and (key >= 0x21 and key <= 0x28))))
         {
             if (!app.setManual()) return true;
