@@ -21,4 +21,6 @@ test {
     _ = @import("client.zig");
     _ = @import("integration_test.zig");
     _ = @import("decoder_input_test.zig");
+    _ = @import("guest_smoke_cli.zig");
+    _ = @import("guest_smoke_test.zig");
 }

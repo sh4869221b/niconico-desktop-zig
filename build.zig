@@ -34,6 +34,16 @@ pub fn build(b: *std.Build) void {
     run.addPassthruArgs();
     b.step("run", "Run Niconico Desktop Zig").dependOn(&run.step);
 
+    const guest_smoke = b.addExecutable(.{ .name = "guest-smoke", .root_module = b.createModule(.{
+        .root_source_file = b.path("src/nico/guest_smoke_cli.zig"),
+        .target = target,
+        .optimize = optimize,
+    }) });
+    const guest_check = b.addRunArtifact(guest_smoke);
+    guest_check.has_side_effects = true;
+    guest_check.addPassthruArgs();
+    b.step("guest-smoke", "Check the guest client with fixtures or an explicit live request budget").dependOn(&guest_check.step);
+
     const tests = b.addRunArtifact(b.addTest(.{ .root_module = core }));
     const service_tests = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("src/nico/cli.zig"),
@@ -46,9 +56,13 @@ pub fn build(b: *std.Build) void {
     const guest_help = b.addRunArtifact(exe);
     guest_help.addArgs(&.{ "nico", "--help" });
     guest_help.expectStdOutMatch("nico search");
+    const guest_fixture = b.addRunArtifact(guest_smoke);
+    guest_fixture.addArg("--fixture");
+    guest_fixture.expectStdOutMatch("\"mode\":\"fixture\"");
     const test_step = b.step("test", "Test the media contract, guest service and application entry points");
     test_step.dependOn(&tests.step);
     test_step.dependOn(&service_tests.step);
     test_step.dependOn(&smoke.step);
     test_step.dependOn(&guest_help.step);
+    test_step.dependOn(&guest_fixture.step);
 }
