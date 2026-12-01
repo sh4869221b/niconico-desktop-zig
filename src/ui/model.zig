@@ -244,6 +244,8 @@ pub const Host = struct {
     dispatch: *const fn (*anyopaque, Action) void,
     poll: *const fn (*anyopaque) Snapshot,
     initial_preferences: Preferences = .{},
+    /// A host without media playback can still open public comments and metadata.
+    can_play_media: bool = true,
     /// Pure navigation policy, evaluated before history during window input.
     /// It may run during a nested message and must not enter the host or UI.
     /// History copies the returned key immediately.

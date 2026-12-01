@@ -56,6 +56,40 @@ fn parameter(query: []const u8, key: []const u8) []const u8 {
     return "";
 }
 
+/// Opt-in first page with enough rows to exercise native list scrolling.
+pub const HistorySearch = struct {
+    pub const row_count = 32;
+    pub const selected_index = 17;
+    pub const top_index = 14;
+
+    entered: Io.Event = .unset,
+    release: Io.Event = .unset,
+    requests: Counter = .init(0),
+
+    pub fn calls(self: *const HistorySearch) u32 {
+        return self.requests.load(.acquire);
+    }
+
+    fn response(self: *HistorySearch, arena: Allocator, io: Io) ![]const u8 {
+        if (self.requests.fetchAdd(1, .monotonic) == 1) {
+            self.entered.set(io);
+            try self.release.waitTimeout(io, timeout());
+        }
+
+        var rows: [row_count]struct { id: []const u8, title: []const u8 } = undefined;
+        for (&rows, 0..) |*row, i| {
+            row.* = if (i == selected_index)
+                .{ .id = Fixture.video_id, .title = Fixture.title }
+            else
+                .{ .id = try arena.print("sm{d}", .{1000 + i}), .title = try arena.print("紙の工作 {d}", .{i + 1}) };
+        }
+        return std.json.Stringify.valueAlloc(arena, .{
+            .meta = .{ .status = 200 },
+            .data = .{ .totalCount = rows.len, .items = rows },
+        }, .{});
+    }
+};
+
 pub const Fixture = struct {
     pub const keyword = "paper-fixture";
     pub const tag = "工房タグ";
@@ -72,6 +106,7 @@ pub const Fixture = struct {
     old_search: Gate = .{},
     new_search: Gate = .{},
     closing_watch: Gate = .{},
+    history_search: ?*HistorySearch = null,
 
     pub fn client(self: *Fixture, io: Io) nico.Client {
         self.io = io;
@@ -100,7 +135,15 @@ pub const Fixture = struct {
         }
         _ = self.counts[@backingInt(route)].fetchAdd(1, .monotonic);
         const body: []const u8 = switch (route) {
-            .search => try self.search(parts[1]),
+            .search => blk: {
+                const query = parts[1];
+                if (self.history_search) |history| {
+                    if (eq(u8, parameter(query, "keyword"), keyword) and parameter(query, "tag").len == 0 and
+                        eq(u8, parameter(query, "page"), "1"))
+                        return .{ .status = 200, .body = try history.response(arena, self.io) };
+                }
+                break :blk try self.search(query);
+            },
             .details =>
             \\<nicovideo_thumb_response status="ok"><thumb><video_id>sm701</video_id><title>合成の短編</title>
             \\<description>紙でつくった町 https://example.invalid/fixture-private-address</description><length>0:04</length><user_id>7</user_id><user_nickname>合成投稿者</user_nickname>
@@ -198,6 +241,62 @@ fn publicOnly(allocator: Allocator, s: model.Snapshot) !void {
     defer allocator.free(text);
     for ([_][]const u8{ "fixture-internal-", "fixture-private-", "fixture-unusable-author", "domand.nicovideo.jp", "nvcomment.nicovideo.jp" }) |marker|
         if (std.mem.find(u8, text, marker) != null) return error.GuestUiExposedInternalData;
+}
+
+/// Revisit a completed search while its second response is still pending.
+pub fn historyScenario(allocator: Allocator, io: Io) !void {
+    var search: HistorySearch = .{};
+    var fixture: Fixture = .{ .history_search = &search };
+    var ctl: Controller = undefined;
+    try ctl.init(allocator, io, fixture.client(io));
+    defer ctl.deinit();
+    defer search.release.set(io);
+    const host = ctl.host();
+    var history: model.History = .{};
+    defer history.deinit(allocator);
+    try history.go(allocator, .{ .kind = .keyword, .key = Fixture.keyword });
+    browse(host, 1, history.current().route);
+    const first = (try settled(io, host, 1, .page)).page;
+    if (first.state != .ready or first.items.len != HistorySearch.row_count or search.calls() != 1)
+        return error.GuestUiHistoryResults;
+    for (first.items, 0..) |card, i| {
+        const item = card.target orelse return error.GuestUiMissingTarget;
+        if (item.kind != .video) return error.GuestUiMissingTarget;
+        for (first.items[0..i]) |previous| {
+            if (eq(u8, item.key, previous.target.?.key) or eq(u8, card.title, previous.title))
+                return error.GuestUiDuplicateHistoryRow;
+        }
+    }
+    const picked = first.items[HistorySearch.selected_index];
+    if (!eq(u8, picked.title, Fixture.title) or !eq(u8, picked.target.?.key, Fixture.video_id))
+        return error.GuestUiHistoryTarget;
+    history.current().selected = HistorySearch.selected_index;
+    history.current().top = HistorySearch.top_index;
+    try history.go(allocator, picked.target.?);
+    browse(host, 2, history.current().route);
+    const detail = (try settled(io, host, 2, .page)).page;
+    if (!eq(u8, detail.video_id, Fixture.video_id) or !history.canBack()) return error.GuestUiMissingDetail;
+    history.index -= 1;
+    const visit = history.current();
+    browse(host, 3, visit.route);
+    try search.entered.waitTimeout(io, timeout());
+    const pending = host.poll(host.context).page;
+    if (pending.ticket != 3 or pending.state != .loading or pending.items.len != 0 or search.calls() != 2)
+        return error.GuestUiHistoryLoading;
+    search.release.set(io);
+    const restored = (try settled(io, host, 3, .page)).page;
+    if (restored.state != .ready or restored.items.len != HistorySearch.row_count or
+        visit.selected != HistorySearch.selected_index or visit.top != HistorySearch.top_index)
+        return error.GuestUiHistoryResults;
+    const again = restored.items[@intCast(visit.selected)];
+    const route = again.target orelse return error.GuestUiMissingTarget;
+    if (!eq(u8, again.title, Fixture.title) or !route.eql(history.visits.items[history.index + 1].route))
+        return error.GuestUiHistoryTarget;
+    if (search.calls() != 2 or fixture.unexpectedRequests() != 0) return error.UnexpectedFixtureRequest;
+}
+
+test "guest host revisits the same selected result after a pending history search" {
+    try historyScenario(std.testing.allocator, std.testing.io);
 }
 
 /// Exercise the product controller and service without opening a socket.

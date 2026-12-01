@@ -72,7 +72,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&smoke.step);
     test_step.dependOn(&guest_help.step);
     test_step.dependOn(&guest_fixture.step);
-    if (target.result.os.tag == .windows) test_step.dependOn(&ui_fixture.step);
+    test_step.dependOn(&ui_fixture.step);
 }
 
 fn linkWindowsView(module: *std.Build.Module) void {

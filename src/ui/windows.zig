@@ -195,6 +195,7 @@ const App = struct {
     const Presentation = struct { ticket: u64, revision: u64 };
 
     host: model.Host,
+    can_play_media: bool = true,
     history: model.History = .{},
     prefs: model.Preferences,
     main: H = null,
@@ -383,6 +384,15 @@ const App = struct {
 
     fn stagePlayer(self: *App) model.Player {
         var p = self.currentPlayer();
+        if (!self.can_play_media) {
+            p.frame = null;
+            if (p.status.len == 0) p.status = switch (p.state) {
+                .idle, .loading => "公開コメントを読み込み中…",
+                .failed => "公開コメントを読み込めませんでした。",
+                .ready => "公開コメント",
+            };
+            return p;
+        }
         if (self.pre_seek_revision == p.frame_revision) {
             p.frame = null;
             if (p.state == .ready) p.state = .loading;
@@ -505,7 +515,8 @@ const App = struct {
         const visit = self.history.current();
         if (visit.selected >= 0 and @as(usize, @intCast(visit.selected)) < page.items.len)
             _ = msg(list, lb_select, @intCast(visit.selected), 0);
-        if (visit.top > 0) _ = msg(list, lb_set_top, @intCast(visit.top), 0);
+        if (visit.top >= 0 and @as(usize, @intCast(visit.top)) < page.items.len)
+            _ = msg(list, lb_set_top, @intCast(visit.top), 0);
         _ = msg(list, 0x0b, 1, 0);
         self.layoutMain();
         _ = win.InvalidateRect(list, null, 1);
@@ -556,7 +567,7 @@ const App = struct {
         }
         for ([_]Id{ .items, .details, .play }) |id| show(h, id, !home);
         if (!home) {
-            _ = s.row(&.{ .details, .play }, &.{ 92, 78 }, 16, y);
+            _ = s.row(&.{ .details, .play }, &.{ 92, if (self.can_play_media) 78 else 128 }, 16, y);
             y += 40;
             s.set(.items, 16, y, s.width - 32, s.height - y - 37);
             _ = msg(child(h, .items), lb_height, 0, win.px(62, s.dpi));
@@ -568,15 +579,16 @@ const App = struct {
         if (id.len == 0) return;
         const owned = a.dupe(u8, id) catch return;
         if (self.player == null) {
-            self.player = top(player_class, w("プレーヤー – Niconico Desktop Zig"), 980, 600) orelse {
+            const title = if (self.can_play_media) w("プレーヤー – Niconico Desktop Zig") else w("公開コメント – Niconico Desktop Zig");
+            self.player = top(player_class, title, 980, 600) orelse {
                 a.free(owned);
-                caption(child(self.main, .status), "プレーヤーを開けませんでした。");
+                caption(child(self.main, .status), if (self.can_play_media) "プレーヤーを開けませんでした。" else "公開コメントを開けませんでした。");
                 return;
             };
             self.createPlayerControls() catch {
                 _ = win.DestroyWindow(self.player);
                 a.free(owned);
-                caption(child(self.main, .status), "プレーヤーの操作部を準備できませんでした。");
+                caption(child(self.main, .status), if (self.can_play_media) "プレーヤーの操作部を準備できませんでした。" else "コメント表示の操作部を準備できませんでした。");
                 return;
             };
             self.player_ready = true;
@@ -653,7 +665,7 @@ const App = struct {
         try button(h, .next, w("次へ"));
         try create(h, .items, w("LISTBOX"), w("検索結果"), tab | 0x200151, border); // notify, owner-draw fixed, has strings
         try button(h, .details, w("詳細を開く"));
-        try button(h, .play, w("再生"));
+        try button(h, .play, if (self.can_play_media) w("再生") else w("コメントを開く"));
         try label(h, .status, w(""));
     }
 
@@ -665,9 +677,9 @@ const App = struct {
         try button(h, .danmaku, w("弾幕"));
         try button(h, .list, w("コメント一覧"));
         try button(h, .overview, w("概要欄"));
-        try button(h, .retry, w("再試行"));
+        try button(h, .retry, if (self.can_play_media) w("再試行") else w("コメントを更新"));
         try create(h, .summary_text, w("EDIT"), w(""), tab | 0x200804, border);
-        try create(h, .stage, stage_class, w("映像"), tab, 0);
+        try create(h, .stage, stage_class, if (self.can_play_media) w("映像") else w("コメントの状態"), tab, 0);
         try button(h, .follow, w("追従を停止"));
         try button(h, .manage, w("NG 管理"));
         try create(h, .comments, w("LISTBOX"), w("コメント一覧"), tab | 0x200101, border);
@@ -679,6 +691,12 @@ const App = struct {
         try create(h, .volume, w("msctls_trackbar32"), w("音量"), tab | 0x10, 0);
         _ = msg(child(h, .volume), tb_max, 0, 100);
         try label(h, .level, w(""));
+        if (!self.can_play_media) {
+            for ([_]Id{ .pause, .seek, .time, .mute, .volume, .level, .danmaku, .follow, .manage }) |id| {
+                enabled(h, id, false);
+                show(h, id, false);
+            }
+        }
     }
 
     fn layoutPlayer(self: *App) void {
@@ -689,6 +707,20 @@ const App = struct {
         const body_top: i32 = 84;
         const body_bottom = s.height - @as(i32, if (compact) 78 else 45);
         s.set(.player_title, 12, 7, s.width - 24, 30);
+        if (!self.can_play_media) {
+            const x = s.row(&.{ .fullscreen, .keys, .list, .overview }, &.{ 78, 76, 126, 80 }, 12, 43);
+            s.set(.retry, x, 43, 112, 30);
+            const state = self.currentPlayer().state;
+            show(h, .retry, state == .failed or state == .ready);
+            const info_h: i32 = if (self.prefs.overview) @min(110, @max(38, @divTrunc(s.height - body_top, 4))) else 0;
+            show(h, .summary_text, self.prefs.overview);
+            if (self.prefs.overview) s.set(.summary_text, 8, body_top, s.width - 16, info_h);
+            const status_y = body_top + info_h;
+            s.set(.stage, 8, status_y, s.width - 16, 52);
+            show(h, .comments, self.prefs.comments);
+            if (self.prefs.comments) s.set(.comments, 8, status_y + 56, s.width - 16, s.height - status_y - 64);
+            return;
+        }
         const x = s.row(&.{ .fullscreen, .keys, .danmaku, .list, .overview }, &.{ 78, 76, 92, 126, 80 }, 12, 43);
         const failed = self.currentPlayer().state == .failed;
         s.set(.retry, x, 43, 62, 30);
@@ -738,7 +770,7 @@ const App = struct {
     }
 
     fn setManual(self: *App) bool {
-        if (self.prefs.follow and !self.manage_ng) {
+        if (self.can_play_media and self.prefs.follow and !self.manage_ng) {
             const ticket = self.player_ticket;
             self.prefs.follow = false;
             self.applyPreferences();
@@ -770,7 +802,7 @@ const App = struct {
         _ = msg(list, 0x0b, 0, 0);
         _ = msg(list, lb_reset, 0, 0);
         caption(child(h, .manage), if (self.manage_ng) "一覧に戻る" else "NG 管理");
-        enabled(h, .follow, !self.manage_ng);
+        enabled(h, .follow, self.can_play_media and !self.manage_ng);
         if (self.manage_ng) {
             for (self.currentPlayer().blocked) |author| {
                 if (author.video.len == 0) {
@@ -802,6 +834,7 @@ const App = struct {
     }
 
     fn playerInput(self: *App, input: PlayerInput) void {
+        if (!self.can_play_media and input != .retry) return;
         // Keep the input itself while the preceding snapshot is retired. Its
         // paused/muted flags, duration and error state are not yet known.
         if (self.calling_host) {
@@ -822,7 +855,8 @@ const App = struct {
             .mute => return if (p.state == .ready) .{ .mute = !p.muted } else null,
             .volume => |v| return if (p.state == .ready) .{ .volume = v } else null,
             .retry => {
-                if (p.state == .failed) self.openPlayer(self.video_id, self.last_ready_position);
+                if (p.state == .failed or (!self.can_play_media and p.state == .ready))
+                    self.openPlayer(self.video_id, if (self.can_play_media) self.last_ready_position else null);
                 return null;
             },
             .cancel_scrub => {
@@ -856,6 +890,7 @@ const App = struct {
     }
 
     fn seekComment(self: *App) void {
+        if (!self.can_play_media) return;
         const raw = msg(child(self.player, .comments), lb_selection, 0, 0);
         if (raw < 0) return;
         const i: usize = @intCast(raw);
@@ -884,8 +919,12 @@ const App = struct {
     }
 
     fn transport(self: *App, force: bool, previous: model.Player) void {
-        const p = self.currentPlayer();
         const h = self.player;
+        if (!self.can_play_media) {
+            if (force) _ = win.InvalidateRect(child(h, .stage), null, 0);
+            return;
+        }
+        const p = self.currentPlayer();
         const ready = p.state == .ready;
         const shown = self.pending_scrub orelse p.position_ms;
         if (force or previous.state != p.state) {
@@ -969,7 +1008,7 @@ const App = struct {
         }
         const p = snapshot.player;
         if (!self.player_ready or p.ticket != self.player_ticket) return;
-        if (p.state == .ready)
+        if (self.can_play_media and p.state == .ready)
             self.last_ready_position = .{ .position_ms = p.position_ms, .paused = p.paused };
         const changed = self.player_revision != p.revision or p.state != previous.state;
         if (changed) {
@@ -978,7 +1017,7 @@ const App = struct {
         }
         self.transport(changed, previous);
         // The WASAPI pump shares this timer even when the video is minimized.
-        self.timer(if (p.state == .ready and !p.paused) 16 else 120);
+        self.timer(if (self.can_play_media and p.state == .ready and !p.paused) 16 else 120);
     }
 
     fn setSort(self: *App, sort: model.Sort, ascending: bool) void {
@@ -1050,8 +1089,10 @@ const App = struct {
     fn settings(self: *App) void {
         const menu = win.CreatePopupMenu() orelse return;
         defer _ = win.DestroyMenu(menu);
-        for ([_]win.Z{ w("弾幕を表示"), w("コメント一覧を表示"), w("再生位置に追従"), w("概要欄を表示") }, [_]bool{ self.prefs.danmaku, self.prefs.comments, self.prefs.follow, self.prefs.overview }, 1..) |name, checked, i|
+        for ([_]win.Z{ w("弾幕を表示"), w("コメント一覧を表示"), w("再生位置に追従"), w("概要欄を表示") }, [_]bool{ self.prefs.danmaku, self.prefs.comments, self.prefs.follow, self.prefs.overview }, 1..) |name, checked, i| {
+            if (!self.can_play_media and (i == 1 or i == 3)) continue;
             _ = win.AppendMenuW(menu, if (checked) 8 else 0, i, name);
+        }
         var rect: win.Rect = .{};
         _ = win.GetWindowRect(child(self.main, .settings), &rect);
         switch (win.TrackPopupMenu(menu, 0x100, rect.left, rect.bottom, 0, self.main, null)) {
@@ -1076,6 +1117,7 @@ const App = struct {
             .mute => self.playerInput(.mute),
             .retry => self.playerInput(.retry),
             .danmaku, .list, .overview, .follow => {
+                if (!self.can_play_media and (id == .danmaku or id == .follow)) return;
                 switch (id) {
                     .danmaku => self.prefs.danmaku = !self.prefs.danmaku,
                     .list => self.prefs.comments = !self.prefs.comments,
@@ -1085,16 +1127,23 @@ const App = struct {
                 self.applyPreferences();
             },
             .manage => {
+                if (!self.can_play_media) return;
                 self.manage_ng = !self.manage_ng;
                 self.populateComments();
             },
-            .keys => _ = win.MessageBoxW(self.player, w("Space　再生 / 一時停止\nM　ミュート\nF11　全画面　　Esc　全画面解除\n再生位置にフォーカスして ← → で5秒、Page Up / Down で30秒移動。\nコメントをダブルクリックまたは Enter で、その時刻へ移動します。"), w("操作キー"), 0x40),
+            .keys => {
+                const help = if (self.can_play_media)
+                    w("Space　再生 / 一時停止\nM　ミュート\nF11　全画面　　Esc　全画面解除\n再生位置にフォーカスして ← → で5秒、Page Up / Down で30秒移動。\nコメントをダブルクリックまたは Enter で、その時刻へ移動します。")
+                else
+                    w("F5　コメントを更新\n↑ / ↓　コメント一覧を移動\nTab / Shift+Tab　操作を移動\nF11　全画面　　Esc　全画面解除");
+                _ = win.MessageBoxW(self.player, help, w("操作キー"), 0x40);
+            },
             else => {},
         }
     }
 
     fn contextMenu(self: *App, lp: isize) void {
-        if (!self.setManual()) return;
+        if (!self.can_play_media or !self.setManual()) return;
         const list = child(self.player, .comments);
         var pt: win.Point = .{};
         if (lp == -1) {
@@ -1216,6 +1265,10 @@ fn preTranslate(app: *App, m: *win.Msg, is_player: bool) bool {
         }
         if (!down) return false;
         switch (key) {
+            0x74 => if (!app.can_play_media) {
+                if (!repeat) app.playerInput(.retry);
+                return true;
+            }, // F5
             0x7a => {
                 if (!repeat) app.fullscreen();
                 return true;
@@ -1230,6 +1283,7 @@ fn preTranslate(app: *App, m: *win.Msg, is_player: bool) bool {
             },
             else => {},
         }
+        if (!app.can_play_media) return false;
         if (focus == child(h, .seek)) {
             const input: App.PlayerInput = switch (key) {
                 0x25 => .{ .seek_by = -5000 },
@@ -1452,7 +1506,7 @@ fn stageProc(h: H, code: u32, wp: usize, lp: isize) callconv(.winapi) isize {
                 return 0;
             }
             const p = app.stagePlayer();
-            const painted = app.surface.paint(h, p, app.track, app.prefs.danmaku);
+            const painted = app.surface.paint(h, p, app.track, app.can_play_media and app.prefs.danmaku);
             if (painted and app.presented_revision != p.frame_revision and win.IsWindowVisible(h) != 0 and win.IsIconic(app.player) == 0) {
                 app.presented_revision = p.frame_revision;
                 app.presented(p.ticket, p.frame_revision);
@@ -1485,7 +1539,7 @@ fn top(class: win.Z, title: win.Z, width: i32, height: i32) H {
 pub fn run(host: model.Host) !void {
     if (running.cmpxchgStrong(false, true, .acquire, .monotonic) != null) return error.AlreadyRunning;
     defer running.store(false, .release);
-    var app: App = .{ .host = host, .prefs = host.initial_preferences };
+    var app: App = .{ .host = host, .can_play_media = host.can_play_media, .prefs = host.initial_preferences };
     defer app.action_strings.deinit();
     defer app.deferred_actions.deinit(a);
     try app.history.go(a, .{});

@@ -40,6 +40,7 @@ pub const Controller = struct {
             .dispatch = dispatch,
             .poll = poll,
             .initial_preferences = self.preferences,
+            .can_play_media = false,
             .prepare_route = view.routeForHistory,
         };
     }
@@ -53,7 +54,7 @@ pub const Controller = struct {
             .save => self.pages.setNotice("この版では登録の保存は未対応です。"),
             .login, .recheck_login => self.login_status = "ゲスト（アプリ内ログインは未対応です）",
             .block => self.players.setNotice("この版ではコメント投稿者の NG 登録は未対応です。"),
-            .pause, .seek_ms, .mute, .volume => self.players.setNotice("動画と音声の再生操作は未対応です。"),
+            .pause, .seek_ms, .mute, .volume => {},
             .preferences => |p| self.preferences = p,
         }
     }
