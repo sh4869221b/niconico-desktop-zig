@@ -1,0 +1,1219 @@
+const std = @import("std");
+const win = @import("winapi.zig");
+const model = @import("model.zig");
+const dm = @import("danmaku.zig");
+const render = @import("render.zig");
+const a = std.heap.page_allocator;
+const w = win.w;
+const H = win.H;
+
+const main_class = w("NiconicoDesktopZig.Browser");
+const player_class = w("NiconicoDesktopZig.Player");
+const stage_class = w("NiconicoDesktopZig.Stage");
+const window_style: u32 = 0x02cf0000; // WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN
+const tab: u32 = 0x10000;
+const border: u32 = 0x200;
+const lb_add = 0x180;
+const lb_reset = 0x184;
+const lb_select = 0x186;
+const lb_selection = 0x188;
+const lb_top = 0x18e;
+const lb_set_top = 0x197;
+const lb_item_at = 0x1a9;
+const lb_height = 0x1a0;
+const tb_pos = 0x400;
+const tb_set_pos = 0x405;
+const tb_max = 0x408;
+
+pub const Id = enum(u16) {
+    back = 100,
+    forward,
+    refresh,
+    home,
+    query,
+    search,
+    tag,
+    saved,
+    history,
+    save,
+    lists,
+    settings,
+    login,
+    check_login,
+    account,
+    heading,
+    summary,
+    example,
+    sort,
+    order,
+    first,
+    previous,
+    page,
+    next,
+    items,
+    details,
+    play,
+    status,
+    player_title = 200,
+    fullscreen,
+    keys,
+    danmaku,
+    list,
+    overview,
+    retry,
+    summary_text,
+    stage,
+    follow,
+    manage,
+    comments,
+    pause,
+    seek,
+    time,
+    mute,
+    volume,
+    level,
+};
+
+fn child(parent: H, id: Id) H {
+    return win.GetDlgItem(parent, @backingInt(id));
+}
+
+fn msg(h: H, code: u32, wp: usize, lp: isize) isize {
+    return win.SendMessageW(h, code, wp, lp);
+}
+
+fn create(parent: H, id: Id, class: win.Z, title: win.Z, style: u32, ex: u32) !void {
+    _ = win.CreateWindowExW(ex, class, title, style | 0x50000000, 0, 0, 0, 0, parent, @ptrFromInt(@backingInt(id)), win.GetModuleHandleW(null), null) orelse return error.CreateControl;
+}
+
+fn button(parent: H, id: Id, text: win.Z) !void {
+    try create(parent, id, w("BUTTON"), text, tab, 0);
+}
+
+fn label(parent: H, id: Id, text: win.Z) !void {
+    try create(parent, id, w("STATIC"), text, 0x80, 0); // SS_NOPREFIX
+}
+
+fn caption(h: H, utf8: []const u8) void {
+    const z = std.unicode.utf8ToUtf16LeAllocZ(a, utf8) catch return;
+    defer a.free(z);
+    _ = win.SetWindowTextW(h, z);
+}
+
+fn addString(h: H, code: u32, utf8: []const u8) void {
+    const z = std.unicode.utf8ToUtf16LeAllocZ(a, utf8) catch return;
+    defer a.free(z);
+    _ = msg(h, code, 0, win.pointer(z.ptr));
+}
+
+fn enabled(parent: H, id: Id, state: bool) void {
+    _ = win.EnableWindow(child(parent, id), @intFromBool(state));
+}
+
+fn show(parent: H, id: Id, state: bool) void {
+    _ = win.ShowWindow(child(parent, id), if (state) 8 else 0);
+}
+
+const Space = struct {
+    parent: H,
+    dpi: u32,
+    width: i32,
+    height: i32,
+
+    fn init(hwnd: H) Space {
+        var r: win.Rect = .{};
+        _ = win.GetClientRect(hwnd, &r);
+        const dpi = @max(1, win.dpiForWindow(hwnd));
+        return .{ .parent = hwnd, .dpi = dpi, .width = @divTrunc(r.right * 96, @as(i32, @intCast(dpi))), .height = @divTrunc(r.bottom * 96, @as(i32, @intCast(dpi))) };
+    }
+
+    fn set(s: Space, id: Id, x: i32, y: i32, width: i32, height: i32) void {
+        const h = child(s.parent, id);
+        _ = win.MoveWindow(h, win.px(x, s.dpi), win.px(y, s.dpi), win.px(@max(0, width), s.dpi), win.px(@max(0, height), s.dpi), 1);
+    }
+
+    fn row(s: Space, controls: []const Id, widths: []const i32, start: i32, y: i32) i32 {
+        var x = start;
+        for (controls, widths) |id, width| {
+            s.set(id, x, y, width, 30);
+            x += width + 5;
+        }
+        return x;
+    }
+};
+
+const Fonts = struct {
+    normal: H = null,
+    title: H = null,
+
+    fn deinit(f: *Fonts) void {
+        if (f.normal) |h| _ = win.DeleteObject(h);
+        if (f.title) |h| _ = win.DeleteObject(h);
+        f.* = .{};
+    }
+
+    fn apply(f: *Fonts, parent: H, is_player: bool) void {
+        const dpi = win.dpiForWindow(parent);
+        var old = f.*;
+        f.normal = win.font(win.px(15, dpi), 400);
+        f.title = win.font(win.px(if (is_player) 18 else 25, dpi), 650);
+        const first: u16 = if (is_player) @backingInt(Id.player_title) else @backingInt(Id.back);
+        const last: u16 = if (is_player) @backingInt(Id.level) else @backingInt(Id.status);
+        for (first..last + 1) |i| {
+            const id: Id = @fromBackingInt(@intCast(i));
+            const font = if (id == .heading or id == .player_title) f.title else f.normal;
+            _ = msg(child(parent, id), 0x30, @intFromPtr(font), 1);
+        }
+        old.deinit();
+    }
+};
+
+const App = struct {
+    host: model.Host,
+    history: model.History = .{},
+    prefs: model.Preferences,
+    main: H = null,
+    player: H = null,
+    main_ready: bool = false,
+    player_ready: bool = false,
+    main_fonts: Fonts = .{},
+    player_fonts: Fonts = .{},
+    snap: model.Snapshot = .{},
+    page_ticket: u64 = 0,
+    player_ticket: u64 = 0,
+    page_revision: ?u64 = null,
+    player_revision: ?u64 = null,
+    presented_revision: ?u64 = null,
+    video_id: []u8 = &.{},
+    last_account: ?u64 = null,
+    full: bool = false,
+    normal_rect: win.Rect = .{},
+    normal_style: isize = 0,
+    track: ?dm.Track = null,
+    surface: render.Stage = .{},
+    pending_scrub: ?u64 = null,
+    followed: ?usize = null,
+    manage_ng: bool = false,
+    poll_interval: u32 = 0,
+
+    fn send(self: *App, command: model.Action) void {
+        self.host.dispatch(self.host.context, command);
+    }
+
+    fn currentPage(self: *App) model.Page {
+        if (self.snap.page.ticket == self.page_ticket) return self.snap.page;
+        return .{ .state = .loading };
+    }
+
+    fn currentPlayer(self: *App) model.Player {
+        if (self.snap.player.ticket == self.player_ticket) return self.snap.player;
+        return .{ .state = .loading };
+    }
+
+    fn rememberSelection(self: *App) void {
+        if (self.page_revision == null) return;
+        const v = self.history.current();
+        const list = child(self.main, .items);
+        v.selected = @intCast(msg(list, lb_selection, 0, 0));
+        v.top = @intCast(msg(list, lb_top, 0, 0));
+    }
+
+    fn load(self: *App) void {
+        self.page_ticket += 1;
+        self.page_revision = null;
+        self.populatePage();
+        const route = self.history.current().route;
+        self.send(.{ .browse = .{ .ticket = self.page_ticket, .route = route } });
+    }
+
+    fn go(self: *App, route: model.Route) void {
+        self.rememberSelection();
+        self.history.go(a, route) catch {
+            caption(child(self.main, .status), "履歴を追加するメモリが不足しています。");
+            return;
+        };
+        self.load();
+    }
+
+    fn search(self: *App, by_tag: bool) void {
+        const field = child(self.main, .query);
+        var units: [4097]u16 = undefined;
+        const len = win.GetWindowTextW(field, &units, units.len);
+        const text = std.unicode.utf16LeToUtf8Alloc(a, units[0..@intCast(@max(len, 0))]) catch return;
+        defer a.free(text);
+        if (model.input(text, by_tag, self.prefs.sort, self.prefs.ascending)) |r| self.go(r) else _ = win.SetFocus(field);
+    }
+
+    fn selectedCard(self: *App) ?model.Card {
+        const i = msg(child(self.main, .items), lb_selection, 0, 0);
+        const items = self.currentPage().items;
+        if (i < 0 or @as(usize, @intCast(i)) >= items.len) return null;
+        return items[@intCast(i)];
+    }
+
+    fn playable(self: *App) ?[]const u8 {
+        const r = self.history.current().route;
+        if (r.kind == .video) return r.key;
+        const page = self.currentPage();
+        if (page.video_id.len > 0) return page.video_id;
+        if (self.selectedCard()) |card| if (card.target.kind == .video) return card.target.key;
+        return null;
+    }
+
+    fn selection(self: *App) void {
+        enabled(self.main, .details, self.selectedCard() != null);
+        enabled(self.main, .play, self.playable() != null);
+    }
+
+    fn populatePage(self: *App) void {
+        const r = self.history.current().route;
+        const page = self.currentPage();
+        const at_home = r.kind == .home;
+        const h = self.main;
+        const name = if (page.title.len > 0) page.title else switch (r.kind) {
+            .home => "ニコニコ動画",
+            .history => "視聴履歴",
+            .saved => "登録済み",
+            .own_mylists => "自分のマイリスト",
+            else => r.key,
+        };
+        caption(child(h, .heading), name);
+        caption(child(h, .summary), if (at_home) "キーワードやタグで動画を検索できます。動画 ID や公式 URL を入力すると詳細を開きます。" else page.summary);
+        const status = if (page.status.len > 0) page.status else if (at_home) "" else switch (page.state) {
+            .idle, .loading => "読み込み中…",
+            .failed => "読み込めませんでした。「更新」で再試行できます。",
+            .ready => if (page.items.len == 0 and r.isSearch()) "該当する動画はありません。" else "",
+        };
+        caption(child(h, .status), status);
+        var buf: [40]u8 = undefined;
+        caption(child(h, .page), std.fmt.bufPrint(&buf, "{d} ページ", .{r.page}) catch "");
+        _ = msg(child(h, .sort), 0x14e, @backingInt(r.sort), 0);
+        caption(child(h, .order), if (r.ascending) "昇順" else "降順");
+        enabled(h, .back, self.history.canBack());
+        enabled(h, .forward, self.history.canForward());
+        enabled(h, .save, !at_home and r.kind != .saved and r.kind != .history);
+        enabled(h, .first, r.page > 1);
+        enabled(h, .previous, r.page > 1);
+        enabled(h, .next, page.next_page and r.page < std.math.maxInt(u32));
+        enabled(h, .order, r.sort != .popular and r.sort != .personalized);
+        const list = child(h, .items);
+        _ = msg(list, 0x0b, 0, 0);
+        _ = msg(list, lb_reset, 0, 0);
+        for (page.items) |item| addString(list, lb_add, item.title);
+        const visit = self.history.current();
+        if (visit.selected >= 0 and @as(usize, @intCast(visit.selected)) < page.items.len)
+            _ = msg(list, lb_select, @intCast(visit.selected), 0);
+        if (visit.top > 0) _ = msg(list, lb_set_top, @intCast(visit.top), 0);
+        _ = msg(list, 0x0b, 1, 0);
+        self.layoutMain();
+        _ = win.InvalidateRect(list, null, 1);
+        self.selection();
+    }
+
+    fn layoutMain(self: *App) void {
+        if (!self.main_ready) return;
+        const h = self.main;
+        const s = Space.init(h);
+        const r = self.history.current().route;
+        const page = self.currentPage();
+        const home = r.kind == .home;
+        const query_x = s.row(&.{ .back, .forward, .refresh, .home }, &.{ 36, 36, 52, 64 }, 12, 10);
+        const kw = @max(70, s.width - query_x - 170);
+        s.set(.query, query_x, 10, kw, 30);
+        _ = s.row(&.{ .search, .tag }, &.{ 60, 85 }, query_x + kw + 5, 10);
+        const compact = s.width < 780;
+        const last = s.row(&.{ .saved, .history, .save, .lists, .settings }, &.{ 74, 78, 72, 87, 54 }, 12, 48);
+        const account_y: i32 = if (compact) 85 else 48;
+        const account_x = s.row(&.{ .login, .check_login }, &.{ 78, 62 }, if (compact) 12 else last, account_y);
+        s.set(.account, account_x + 2, account_y + 5, @max(1, s.width - account_x - 15), 23);
+        var y: i32 = account_y + 48;
+        s.set(.heading, 16, y, s.width - 32, 38);
+        y += 43;
+        const summary = home or page.summary.len > 0;
+        show(h, .summary, summary);
+        if (summary) {
+            const height: i32 = if (home) 50 else @min(118, @max(50, @divTrunc(s.height, 6)));
+            s.set(.summary, 16, y, s.width - 32, height);
+            y += height + 6;
+        }
+        show(h, .example, home);
+        if (home) s.set(.example, 16, y, 208, 34);
+        const paging = !home and (r.isSearch() or page.next_page or r.page > 1);
+        for ([_]Id{ .sort, .order }) |id| show(h, id, r.isSearch());
+        for ([_]Id{ .first, .previous, .next, .page }) |id| show(h, id, paging);
+        var x: i32 = 16;
+        if (r.isSearch()) {
+            s.set(.sort, x, y, 162, 320);
+            x += 168;
+            s.set(.order, x, y, 54, 30);
+            x += 60;
+        }
+        if (paging) {
+            _ = s.row(&.{ .first, .previous, .page, .next }, &.{ 74, 52, 76, 52 }, x, y);
+            y += 40;
+        }
+        for ([_]Id{ .items, .details, .play }) |id| show(h, id, !home);
+        if (!home) {
+            _ = s.row(&.{ .details, .play }, &.{ 92, 78 }, 16, y);
+            y += 40;
+            s.set(.items, 16, y, s.width - 32, s.height - y - 37);
+            _ = msg(child(h, .items), lb_height, 0, win.px(62, s.dpi));
+        }
+        s.set(.status, 16, s.height - 30, s.width - 32, 24);
+    }
+
+    fn openPlayer(self: *App, id: []const u8) void {
+        if (id.len == 0) return;
+        const owned = a.dupe(u8, id) catch return;
+        if (self.player == null) {
+            self.player = top(player_class, w("プレーヤー – Niconico Desktop Zig"), 980, 600) orelse {
+                a.free(owned);
+                caption(child(self.main, .status), "プレーヤーを開けませんでした。");
+                return;
+            };
+            self.createPlayerControls() catch {
+                _ = win.DestroyWindow(self.player);
+                a.free(owned);
+                caption(child(self.main, .status), "プレーヤーの操作部を準備できませんでした。");
+                return;
+            };
+            self.player_ready = true;
+            self.player_fonts.apply(self.player, true);
+        }
+        a.free(self.video_id);
+        self.video_id = owned;
+        self.player_ticket += 1;
+        self.player_revision = null;
+        self.presented_revision = null;
+        self.pending_scrub = null;
+        self.manage_ng = false;
+        self.rebuildPlayer();
+        self.transport(true, .{});
+        _ = win.ShowWindow(self.player, if (win.IsIconic(self.player) != 0) 9 else 5);
+        _ = win.SetForegroundWindow(self.player);
+        self.send(.{ .open_player = .{ .ticket = self.player_ticket, .video_id = self.video_id } });
+        self.timer(16);
+    }
+
+    fn closePlayer(self: *App) void {
+        const was_ready = self.player_ready;
+        self.player_ready = false;
+        self.player = null;
+        self.surface.deinit();
+        if (self.track) |*track| track.deinit();
+        self.track = null;
+        self.full = false;
+        self.pending_scrub = null;
+        self.player_fonts.deinit();
+        self.player_ticket += 1;
+        if (was_ready) self.send(.close_player);
+        self.timer(120);
+    }
+
+    fn timer(self: *App, interval: u32) void {
+        if (!self.main_ready or interval == self.poll_interval) return;
+        if (win.SetTimer(self.main, 1, interval, null) != 0) self.poll_interval = interval;
+    }
+
+    fn createMainControls(self: *App) !void {
+        const h = self.main;
+        try button(h, .back, w("‹"));
+        try button(h, .forward, w("›"));
+        try button(h, .refresh, w("更新"));
+        try button(h, .home, w("ホーム"));
+        try create(h, .query, w("EDIT"), w(""), tab | 0x80, border);
+        _ = msg(child(h, .query), 0xc5, 4096, 0); // EM_SETLIMITTEXT
+        _ = msg(child(h, .query), 0x1501, 1, win.pointer(w("キーワード・タグ・動画 ID・URL")));
+        try button(h, .search, w("検索"));
+        try button(h, .tag, w("タグ検索"));
+        try button(h, .saved, w("登録済み"));
+        try button(h, .history, w("視聴履歴"));
+        try button(h, .save, w("☆ 登録"));
+        try button(h, .lists, w("マイリスト"));
+        try button(h, .settings, w("設定"));
+        try button(h, .login, w("ログイン"));
+        try button(h, .check_login, w("再確認"));
+        try label(h, .account, w(""));
+        try label(h, .heading, w(""));
+        try create(h, .summary, w("EDIT"), w(""), tab | 0x200804, 0); // read-only, multiline, vertical scroll
+        try button(h, .example, w("「初音ミク」を入力"));
+        try create(h, .sort, w("COMBOBOX"), w("並べ替え"), tab | 0x200203, 0);
+        for (model.sort_labels) |name| addString(child(h, .sort), 0x143, name);
+        try button(h, .order, w("降順"));
+        try button(h, .first, w("先頭へ"));
+        try button(h, .previous, w("前へ"));
+        try label(h, .page, w(""));
+        try button(h, .next, w("次へ"));
+        try create(h, .items, w("LISTBOX"), w("検索結果"), tab | 0x200151, border); // notify, owner-draw fixed, has strings
+        try button(h, .details, w("詳細を開く"));
+        try button(h, .play, w("再生"));
+        try label(h, .status, w(""));
+    }
+
+    fn createPlayerControls(self: *App) !void {
+        const h = self.player;
+        try label(h, .player_title, w(""));
+        try button(h, .fullscreen, w("全画面"));
+        try button(h, .keys, w("操作キー"));
+        try button(h, .danmaku, w("弾幕"));
+        try button(h, .list, w("コメント一覧"));
+        try button(h, .overview, w("概要欄"));
+        try button(h, .retry, w("再試行"));
+        try create(h, .summary_text, w("EDIT"), w(""), tab | 0x200804, border);
+        try create(h, .stage, stage_class, w("映像"), tab, 0);
+        try button(h, .follow, w("追従を停止"));
+        try button(h, .manage, w("NG 管理"));
+        try create(h, .comments, w("LISTBOX"), w("コメント一覧"), tab | 0x200101, border);
+        try button(h, .pause, w("再生"));
+        try create(h, .seek, w("msctls_trackbar32"), w("再生位置"), tab | 0x10, 0);
+        _ = msg(child(h, .seek), tb_max, 0, 10000);
+        try label(h, .time, w(""));
+        try button(h, .mute, w("ミュート"));
+        try create(h, .volume, w("msctls_trackbar32"), w("音量"), tab | 0x10, 0);
+        _ = msg(child(h, .volume), tb_max, 0, 100);
+        try label(h, .level, w(""));
+    }
+
+    fn layoutPlayer(self: *App) void {
+        if (!self.player_ready) return;
+        const h = self.player;
+        const s = Space.init(h);
+        const compact = s.width < 780;
+        const body_top: i32 = 84;
+        const body_bottom = s.height - @as(i32, if (compact) 78 else 45);
+        s.set(.player_title, 12, 7, s.width - 24, 30);
+        const x = s.row(&.{ .fullscreen, .keys, .danmaku, .list, .overview }, &.{ 78, 76, 92, 126, 80 }, 12, 43);
+        const failed = self.currentPlayer().state == .failed;
+        s.set(.retry, x, 43, 62, 30);
+        show(h, .retry, failed);
+        const comments = self.prefs.comments;
+        const panel_width = std.math.clamp(@divTrunc(s.width * 3, 10), 246, 340);
+        const panel_height = std.math.clamp(@divTrunc(body_bottom - body_top, 3), 65, 145);
+        const stage_w = if (!compact and comments) s.width - panel_width - 20 else s.width - 16;
+        const stage_bottom = if (compact and comments) body_bottom - panel_height - 5 else body_bottom;
+        const info = self.prefs.overview;
+        const info_h = @min(110, @max(38, @divTrunc(stage_bottom - body_top, 4)));
+        show(h, .summary_text, info);
+        if (info) s.set(.summary_text, 8, body_top, stage_w, info_h);
+        const video_y = body_top + @as(i32, if (info) info_h + 4 else 0);
+        s.set(.stage, 8, video_y, stage_w, stage_bottom - video_y);
+        for ([_]Id{ .follow, .manage, .comments }) |id| show(h, id, comments);
+        if (comments) {
+            const panel_x = if (compact) 8 else s.width - panel_width - 8;
+            const panel_y = if (compact) body_bottom - panel_height else body_top;
+            const panel_w = if (compact) s.width - 16 else panel_width;
+            _ = s.row(&.{ .follow, .manage }, &.{ 128, 94 }, panel_x, panel_y);
+            s.set(.comments, panel_x, panel_y + 33, panel_w, body_bottom - panel_y - 33);
+        }
+        const base = body_bottom + 6;
+        s.set(.pause, 8, base, 85, 30);
+        const seek_w = @max(72, s.width - @as(i32, if (compact) 245 else 495));
+        s.set(.seek, 99, base, seek_w, 30);
+        s.set(.time, 104 + seek_w, base + 6, 136, 24);
+        const audio_x: i32 = if (compact) 8 else 245 + seek_w;
+        const audio_y = base + @as(i32, if (compact) 33 else 0);
+        s.set(.mute, audio_x, audio_y, 89, 30);
+        s.set(.volume, audio_x + 94, audio_y, 99, 30);
+        s.set(.level, audio_x + 198, audio_y + 6, 50, 24);
+    }
+
+    fn applyPreferences(self: *App) void {
+        self.send(.{ .preferences = self.prefs });
+        if (!self.player_ready) return;
+        const h = self.player;
+        caption(child(h, .danmaku), if (self.prefs.danmaku) "弾幕を隠す" else "弾幕を表示");
+        caption(child(h, .list), if (self.prefs.comments) "コメント一覧を隠す" else "コメント一覧を表示");
+        caption(child(h, .overview), if (self.prefs.overview) "概要を隠す" else "概要を表示");
+        caption(child(h, .follow), if (self.prefs.follow) "追従を停止" else "再生位置に追従");
+        self.followed = null;
+        self.layoutPlayer();
+        _ = win.InvalidateRect(child(h, .stage), null, 0);
+    }
+
+    fn setManual(self: *App) void {
+        if (self.prefs.follow and !self.manage_ng) {
+            self.prefs.follow = false;
+            self.applyPreferences();
+        }
+    }
+
+    fn rebuildPlayer(self: *App) void {
+        const p = self.currentPlayer();
+        self.surface.invalidate();
+        if (self.track) |*t| t.deinit();
+        self.track = dm.Track.init(a, p.comments, p.blocked) catch null;
+        self.followed = null;
+        const title = if (p.title.len != 0) p.title else self.video_id;
+        caption(child(self.player, .player_title), title);
+        caption(child(self.player, .summary_text), if (p.summary.len > 0) p.summary else "概要欄はありません。");
+        caption(child(self.player, .danmaku), if (self.prefs.danmaku) "弾幕を隠す" else "弾幕を表示");
+        caption(child(self.player, .list), if (self.prefs.comments) "コメント一覧を隠す" else "コメント一覧を表示");
+        caption(child(self.player, .overview), if (self.prefs.overview) "概要を隠す" else "概要を表示");
+        caption(child(self.player, .follow), if (self.prefs.follow) "追従を停止" else "再生位置に追従");
+        self.populateComments();
+        self.layoutPlayer();
+    }
+
+    fn populateComments(self: *App) void {
+        const h = self.player;
+        const list = child(h, .comments);
+        _ = msg(list, 0x0b, 0, 0);
+        _ = msg(list, lb_reset, 0, 0);
+        caption(child(h, .manage), if (self.manage_ng) "一覧に戻る" else "NG 管理");
+        enabled(h, .follow, !self.manage_ng);
+        if (self.manage_ng) {
+            for (self.currentPlayer().blocked) |author| {
+                if (author.video.len == 0) {
+                    addString(list, lb_add, author.id);
+                } else {
+                    const text = std.fmt.allocPrint(a, "{s}（{s}）", .{ author.id, author.video }) catch continue;
+                    defer a.free(text);
+                    addString(list, lb_add, text);
+                }
+            }
+        } else if (self.track) |t| {
+            var line: std.ArrayList(u16) = .empty;
+            defer line.deinit(a);
+            for (t.rows) |row| {
+                var clock_buf: [40]u8 = undefined;
+                const clock = formatTime(&clock_buf, row.time);
+                line.clearRetainingCapacity();
+                line.ensureTotalCapacity(a, clock.len + 3 + row.text.len + 1) catch break;
+                for (clock) |c| line.appendAssumeCapacity(c);
+                line.appendSliceAssumeCapacity(&.{ ' ', ' ', ' ' });
+                for (row.text) |c| line.appendAssumeCapacity(if (c == '\n' or c == '\r' or c == '\t') ' ' else c);
+                line.appendAssumeCapacity(0);
+                _ = msg(list, lb_add, 0, win.pointer(line.items.ptr));
+            }
+        }
+        _ = msg(list, 0x0b, 1, 0);
+        _ = win.InvalidateRect(list, null, 1);
+        self.followed = null;
+    }
+
+    fn performSeek(self: *App, at: u64) void {
+        const p = self.currentPlayer();
+        if (p.state != .ready or p.duration_ms == 0) return;
+        self.pending_scrub = null;
+        self.followed = null;
+        self.send(.{ .seek_ms = @min(at, p.duration_ms) });
+    }
+
+    fn seekComment(self: *App) void {
+        const raw = msg(child(self.player, .comments), lb_selection, 0, 0);
+        if (raw < 0) return;
+        const i: usize = @intCast(raw);
+        if (self.manage_ng) {
+            const blocked = self.currentPlayer().blocked;
+            if (i < blocked.len) self.send(.{ .block = .{ .author = blocked[i], .blocked = false } });
+        } else if (self.track) |t| if (i < t.rows.len) self.performSeek(t.rows[i].time);
+    }
+
+    fn fullscreen(self: *App) void {
+        const h = self.player;
+        if (!self.full) {
+            var monitor: win.Monitor = .{};
+            if (win.GetWindowRect(h, &self.normal_rect) == 0 or win.GetMonitorInfoW(win.MonitorFromWindow(h, 2), &monitor) == 0) return;
+            self.normal_style = win.GetWindowLongPtrW(h, -16);
+            _ = win.SetWindowLongPtrW(h, -16, self.normal_style & ~@as(isize, 0x00cf0000));
+            const r = monitor.area;
+            _ = win.SetWindowPos(h, null, r.left, r.top, r.right - r.left, r.bottom - r.top, 0x24);
+        } else {
+            _ = win.SetWindowLongPtrW(h, -16, self.normal_style);
+            const r = self.normal_rect;
+            _ = win.SetWindowPos(h, null, r.left, r.top, r.right - r.left, r.bottom - r.top, 0x24);
+        }
+        self.full = !self.full;
+        caption(child(h, .fullscreen), if (self.full) "全画面解除" else "全画面");
+    }
+
+    fn transport(self: *App, force: bool, previous: model.Player) void {
+        const p = self.currentPlayer();
+        const h = self.player;
+        const ready = p.state == .ready;
+        const shown = self.pending_scrub orelse p.position_ms;
+        if (force or previous.state != p.state) {
+            enabled(h, .pause, ready or p.state == .loading);
+            enabled(h, .seek, ready and p.duration_ms != 0);
+            enabled(h, .mute, ready);
+            enabled(h, .volume, ready);
+        }
+        if (force or previous.duration_ms != p.duration_ms) enabled(h, .seek, ready and p.duration_ms != 0);
+        if (force or p.paused != previous.paused) caption(child(h, .pause), if (p.paused) "再生" else "一時停止");
+        if (force or p.muted != previous.muted) caption(child(h, .mute), if (p.muted) "ミュート解除" else "ミュート");
+        if (force or p.volume != previous.volume) {
+            _ = msg(child(h, .volume), tb_set_pos, 1, @min(p.volume, 100));
+            var buf: [24]u8 = undefined;
+            caption(child(h, .level), std.fmt.bufPrint(&buf, "{d}%", .{@min(p.volume, 100)}) catch "");
+        }
+        if (force or previous.position_ms != p.position_ms or previous.duration_ms != p.duration_ms or self.pending_scrub != null) {
+            const fraction: i32 = if (p.duration_ms == 0) 0 else @intCast(@as(u128, @min(shown, p.duration_ms)) * 10000 / p.duration_ms);
+            if (self.pending_scrub == null and msg(child(h, .seek), tb_pos, 0, 0) != fraction)
+                _ = msg(child(h, .seek), tb_set_pos, 1, fraction);
+            if (force or shown / 1000 != previous.position_ms / 1000 or p.duration_ms != previous.duration_ms) {
+                var left: [40]u8 = undefined;
+                var right: [40]u8 = undefined;
+                var combined: [96]u8 = undefined;
+                caption(child(h, .time), std.fmt.bufPrint(&combined, "{s} / {s}", .{
+                    formatTime(&left, shown), if (p.duration_ms == 0) "--:--" else formatTime(&right, p.duration_ms),
+                }) catch "");
+            }
+        }
+        if (self.prefs.follow and self.prefs.comments and !self.manage_ng) if (self.track) |t| {
+            const row = t.followedRow(p.position_ms);
+            if (row != self.followed) {
+                self.followed = row;
+                const list = child(h, .comments);
+                if (row) |i| {
+                    _ = msg(list, lb_select, i, 0);
+                } else {
+                    _ = msg(list, lb_select, std.math.maxInt(usize), 0);
+                    _ = msg(list, lb_set_top, 0, 0);
+                }
+            }
+        };
+        if (force or p.frame_revision != previous.frame_revision or
+            (self.prefs.danmaku and p.position_ms != previous.position_ms))
+            _ = win.InvalidateRect(child(h, .stage), null, 0);
+    }
+
+    fn tick(self: *App) void {
+        const previous = self.currentPlayer();
+        const previous_page = self.currentPage();
+        self.snap = self.host.poll(self.host.context);
+        const account_hash = std.hash.Wyhash.hash(0, self.snap.login_status);
+        if (self.last_account != account_hash) {
+            self.last_account = account_hash;
+            caption(child(self.main, .account), self.snap.login_status);
+        }
+        const page = self.snap.page;
+        if (page.ticket == self.page_ticket and (self.page_revision != page.revision or previous_page.state != page.state)) {
+            if (self.page_revision != null) self.rememberSelection();
+            self.page_revision = page.revision;
+            self.populatePage();
+        }
+        if (!self.player_ready) return;
+        const p = self.currentPlayer();
+        const changed = self.snap.player.ticket == self.player_ticket and (self.player_revision != p.revision or p.state != previous.state);
+        if (changed) {
+            self.player_revision = p.revision;
+            self.rebuildPlayer();
+        }
+        self.transport(changed, previous);
+        self.timer(if (p.state == .ready and !p.paused and win.IsIconic(self.player) == 0) 16 else 120);
+    }
+
+    fn setSort(self: *App, sort: model.Sort, ascending: bool) void {
+        var route = self.history.current().route;
+        if (!route.isSearch()) return;
+        route.sort = sort;
+        route.ascending = ascending and sort != .popular and sort != .personalized;
+        route.page = 1;
+        self.prefs.sort = sort;
+        self.prefs.ascending = route.ascending;
+        self.send(.{ .preferences = self.prefs });
+        self.go(route);
+    }
+
+    fn mainCommand(self: *App, id: Id, code: u16) void {
+        if (id == .items) {
+            if (code == 2) {
+                if (self.selectedCard()) |card| self.go(card.target);
+            } else if (code == 1) self.selection();
+            return;
+        }
+        if (id == .sort) {
+            if (code == 1) {
+                const i = msg(child(self.main, .sort), 0x147, 0, 0);
+                if (i >= 0 and i < model.sorts.len) self.setSort(model.sorts[@intCast(i)], self.prefs.ascending);
+            }
+            return;
+        }
+        if (code != 0) return;
+        const r = self.history.current().route;
+        switch (id) {
+            .query, .items, .sort => {},
+            .search, .tag => self.search(id == .tag),
+            .back, .forward => {
+                const back = id == .back;
+                if (if (back) !self.history.canBack() else !self.history.canForward()) return;
+                self.rememberSelection();
+                if (back) self.history.index -= 1 else self.history.index += 1;
+                self.load();
+            },
+            .refresh => {
+                self.rememberSelection();
+                self.load();
+            },
+            .home => self.go(.{}),
+            .saved => self.go(.{ .kind = .saved }),
+            .history => self.go(.{ .kind = .history }),
+            .lists => self.go(.{ .kind = .own_mylists }),
+            .save => self.send(.{ .save = r }),
+            .login => self.send(.login),
+            .check_login => self.send(.recheck_login),
+            .example => {
+                caption(child(self.main, .query), "初音ミク");
+                _ = win.SetFocus(child(self.main, .query));
+            },
+            .first, .previous, .next => {
+                var dest = r;
+                dest.page = switch (id) {
+                    .first => 1,
+                    .previous => @max(1, r.page -| 1),
+                    else => r.page +| 1,
+                };
+                self.go(dest);
+            },
+            .order => self.setSort(r.sort, !r.ascending),
+            .details => if (self.selectedCard()) |card| self.go(card.target),
+            .play => if (self.playable()) |key| self.openPlayer(key),
+            .settings => self.settings(),
+            else => {},
+        }
+    }
+
+    fn settings(self: *App) void {
+        const menu = win.CreatePopupMenu() orelse return;
+        defer _ = win.DestroyMenu(menu);
+        for ([_]win.Z{ w("弾幕を表示"), w("コメント一覧を表示"), w("再生位置に追従"), w("概要欄を表示") }, [_]bool{ self.prefs.danmaku, self.prefs.comments, self.prefs.follow, self.prefs.overview }, 1..) |name, checked, i|
+            _ = win.AppendMenuW(menu, if (checked) 8 else 0, i, name);
+        var rect: win.Rect = .{};
+        _ = win.GetWindowRect(child(self.main, .settings), &rect);
+        switch (win.TrackPopupMenu(menu, 0x100, rect.left, rect.bottom, 0, self.main, null)) {
+            1 => self.prefs.danmaku = !self.prefs.danmaku,
+            2 => self.prefs.comments = !self.prefs.comments,
+            3 => self.prefs.follow = !self.prefs.follow,
+            4 => self.prefs.overview = !self.prefs.overview,
+            else => return,
+        }
+        self.applyPreferences();
+    }
+
+    fn playerCommand(self: *App, id: Id, code: u16) void {
+        if (id == .comments) {
+            if (code == 2) self.seekComment();
+            return;
+        }
+        if (code != 0) return;
+        const p = self.currentPlayer();
+        switch (id) {
+            .fullscreen => self.fullscreen(),
+            .pause => if (p.state == .ready or p.state == .loading) self.send(.{ .pause = !p.paused }),
+            .mute => if (p.state == .ready) self.send(.{ .mute = !p.muted }),
+            .retry => self.openPlayer(self.video_id),
+            .danmaku, .list, .overview, .follow => {
+                switch (id) {
+                    .danmaku => self.prefs.danmaku = !self.prefs.danmaku,
+                    .list => self.prefs.comments = !self.prefs.comments,
+                    .overview => self.prefs.overview = !self.prefs.overview,
+                    else => self.prefs.follow = !self.prefs.follow,
+                }
+                self.applyPreferences();
+            },
+            .manage => {
+                self.manage_ng = !self.manage_ng;
+                self.populateComments();
+            },
+            .keys => _ = win.MessageBoxW(self.player, w("Space　再生 / 一時停止\nM　ミュート\nF11　全画面　　Esc　全画面解除\n再生位置にフォーカスして ← → で5秒、Page Up / Down で30秒移動。\nコメントをダブルクリックまたは Enter で、その時刻へ移動します。"), w("操作キー"), 0x40),
+            else => {},
+        }
+    }
+
+    fn contextMenu(self: *App, lp: isize) void {
+        const list = child(self.player, .comments);
+        self.setManual();
+        var pt: win.Point = .{};
+        if (lp == -1) {
+            var rect: win.Rect = .{};
+            _ = win.GetWindowRect(list, &rect);
+            pt = .{ .x = rect.left + 12, .y = rect.top + 12 };
+        } else {
+            const packed_point: usize = @bitCast(lp);
+            pt = .{ .x = @as(i16, @bitCast(@as(u16, @truncate(packed_point)))), .y = @as(i16, @bitCast(@as(u16, @truncate(packed_point >> 16)))) };
+            var relative = pt;
+            _ = win.ScreenToClient(list, &relative);
+            const idx = msg(list, lb_item_at, 0, packPoint(relative));
+            if (idx < 0 or (idx >> 16) != 0) return;
+            _ = msg(list, lb_select, @intCast(idx), 0);
+        }
+        const raw = msg(list, lb_selection, 0, 0);
+        if (raw < 0) return;
+        const index: usize = @intCast(raw);
+        const blocking = !self.manage_ng;
+        const author = if (blocking) blk: {
+            const t = self.track orelse return;
+            if (index >= t.rows.len) return;
+            break :blk t.rows[index].author;
+        } else blk: {
+            const blocked = self.currentPlayer().blocked;
+            if (index >= blocked.len) return;
+            break :blk blocked[index];
+        };
+        if (author.id.len == 0) return;
+        // TrackPopupMenu runs a nested message loop. Hold private copies in
+        // case a timer replaces the published comments while the menu is open.
+        const owned_id = a.dupe(u8, author.id) catch return;
+        defer a.free(owned_id);
+        const scope = a.dupe(u8, author.video) catch return;
+        defer a.free(scope);
+        const ticket = self.player_ticket;
+        const menu = win.CreatePopupMenu() orelse return;
+        defer _ = win.DestroyMenu(menu);
+        _ = win.AppendMenuW(menu, 0, 1, if (blocking) w("このユーザーを NG") else w("NG を解除"));
+        if (win.TrackPopupMenu(menu, 0x102, pt.x, pt.y, 0, self.player, null) == 1 and ticket == self.player_ticket) {
+            self.send(.{ .block = .{ .author = .{ .id = owned_id, .video = scope }, .blocked = blocking } });
+        }
+    }
+};
+
+fn formatTime(buf: []u8, ms: u64) []const u8 {
+    const seconds = ms / 1000;
+    const minute = seconds / 60;
+    if (minute < 60) return std.fmt.bufPrint(buf, "{d}:{d:0>2}", .{ minute, seconds % 60 }) catch "";
+    return std.fmt.bufPrint(buf, "{d}:{d:0>2}:{d:0>2}", .{ minute / 60, minute % 60, seconds % 60 }) catch "";
+}
+
+fn packPoint(point: win.Point) isize {
+    const x: u16 = @truncate(@as(u32, @bitCast(point.x)));
+    const y: u16 = @truncate(@as(u32, @bitCast(point.y)));
+    return @as(isize, x) | (@as(isize, y) << 16);
+}
+
+fn paintCard(app: *App, item: *const win.DrawItem) void {
+    const selected = (item.state & 1) != 0;
+    _ = win.FillRect(item.dc, &item.rect, win.GetSysColorBrush(if (selected) 13 else 5));
+    const page = app.currentPage();
+    if (item.item >= page.items.len) return;
+    const card = page.items[item.item];
+    const dpi = win.dpiForWindow(item.hwnd);
+    const pad = win.px(6, dpi);
+    var x = item.rect.left + pad;
+    if (card.thumbnail) |image| if (image.valid()) {
+        const r: model.Rect = .{ .x = x, .y = item.rect.top + pad, .w = win.px(86, dpi), .h = item.rect.bottom - item.rect.top - pad * 2 };
+        _ = render.frame(item.dc, r.fit(image.width, image.height), image);
+        x += r.w + pad;
+    };
+    const state = win.SaveDC(item.dc);
+    defer _ = win.RestoreDC(item.dc, state);
+    _ = win.SetBkMode(item.dc, 1);
+    _ = win.SetTextColor(item.dc, win.GetSysColor(if (selected) 14 else 8));
+    _ = win.SelectObject(item.dc, app.main_fonts.normal);
+    var r: win.Rect = .{ .left = x, .top = item.rect.top + pad, .right = item.rect.right - pad, .bottom = item.rect.bottom - pad };
+    if (std.unicode.utf8ToUtf16LeAlloc(a, card.title)) |s| {
+        defer a.free(s);
+        win.text(item.dc, s, &r, 0x8020);
+    } else |_| {}
+    r.top += win.px(24, dpi);
+    if (std.unicode.utf8ToUtf16LeAlloc(a, card.subtitle)) |s| {
+        defer a.free(s);
+        win.text(item.dc, s, &r, 0x8020);
+    } else |_| {}
+    if (item.state & 0x10 != 0) _ = win.DrawFocusRect(item.dc, &item.rect);
+}
+
+fn pressed(key: i32) bool {
+    return win.GetKeyState(key) < 0;
+}
+
+fn imeComposing(h: H) bool {
+    const ctx = win.ImmGetContext(h) orelse return false;
+    defer _ = win.ImmReleaseContext(h, ctx);
+    return win.ImmGetCompositionStringW(ctx, 8, null, 0) > 0;
+}
+
+fn preTranslate(app: *App, m: *win.Msg, is_player: bool) bool {
+    const key = m.wp;
+    const down = m.message == 0x100 or m.message == 0x104;
+    const repeat = (@as(usize, @bitCast(m.lp)) & (1 << 30)) != 0;
+    const h = if (is_player) app.player else app.main;
+    const focus = win.GetFocus();
+    if (is_player) {
+        const in_list = m.hwnd == child(h, .comments);
+        if (in_list and (m.message == 0x201 or m.message == 0x204 or m.message == 0x20a or
+            (down and (key >= 0x21 and key <= 0x28)))) app.setManual();
+        if (!down) return false;
+        switch (key) {
+            0x7a => {
+                if (!repeat) app.fullscreen();
+                return true;
+            }, // F11
+            0x1b => if (app.full) {
+                if (!repeat) app.fullscreen();
+                return true;
+            },
+            0x0d => if (in_list) {
+                if (!repeat) app.seekComment();
+                return true;
+            },
+            else => {},
+        }
+        if (focus == child(h, .seek)) {
+            const p = app.currentPlayer();
+            const at: u64 = switch (key) {
+                0x25 => model.seekRelative(p.position_ms, p.duration_ms, -5000),
+                0x27 => model.seekRelative(p.position_ms, p.duration_ms, 5000),
+                0x21 => model.seekRelative(p.position_ms, p.duration_ms, 30000),
+                0x22 => model.seekRelative(p.position_ms, p.duration_ms, -30000),
+                0x24 => 0,
+                0x23 => p.duration_ms,
+                else => return false,
+            };
+            app.performSeek(at);
+            return true;
+        }
+        if (in_list or focus == child(h, .summary_text) or focus == child(h, .volume)) return false;
+        if (key == 'M') {
+            if (!repeat) app.playerCommand(.mute, 0);
+            return true;
+        }
+        // Native buttons handle Space on release. Do not also toggle playback.
+        if (key == 0x20 and (focus == h or focus == child(h, .stage) or focus == null)) {
+            if (!repeat) app.playerCommand(.pause, 0);
+            return true;
+        }
+    } else {
+        if (m.message == 0x202 and m.hwnd == child(h, .items)) {
+            const hit = msg(m.hwnd, lb_item_at, 0, m.lp);
+            if (hit >= 0 and hit >> 16 == 0 and @as(usize, @intCast(hit)) < app.currentPage().items.len) {
+                const card = app.currentPage().items[@intCast(hit)];
+                const x: u16 = @truncate(@as(usize, @bitCast(m.lp)));
+                if (card.target.kind == .video and card.thumbnail != null and card.thumbnail.?.valid() and x < win.px(98, win.dpiForWindow(h))) {
+                    app.openPlayer(card.target.key);
+                    // The listbox still needs its button-up to release capture.
+                    return false;
+                }
+            }
+        }
+        if (!down) return false;
+        if (focus == child(h, .query) and key == 0x0d) {
+            if (imeComposing(focus)) return false;
+            if (!repeat) app.search(false);
+            return true;
+        }
+        const id: Id = if (key == 0x74) .refresh else if (pressed(0x12) and key == 0x25) .back else if (pressed(0x12) and key == 0x27) .forward else if (key == 0x0d and focus == child(h, .items)) .details else blk: {
+            if (pressed(0x11) and key == 'L') {
+                _ = win.SetFocus(child(h, .query));
+                _ = msg(child(h, .query), 0xb1, 0, -1);
+                return true;
+            }
+            if (key == 0x75) {
+                const list = child(h, .items);
+                _ = win.SetFocus(if (focus == child(h, .query) and win.IsWindowVisible(list) != 0) list else child(h, .query));
+                return true;
+            }
+            break :blk .query;
+        };
+        if (id != .query) {
+            if (!repeat) app.mainCommand(id, 0);
+            return true;
+        }
+    }
+    return false;
+}
+
+fn dpiChanged(hwnd: H, lp: isize) void {
+    const r: *const win.Rect = @ptrFromInt(@as(usize, @bitCast(lp)));
+    _ = win.SetWindowPos(hwnd, null, r.left, r.top, r.right - r.left, r.bottom - r.top, 0x14);
+}
+
+fn minimum(hwnd: H, lp: isize, width: i32, height: i32) void {
+    const limits: *win.MinMax = @ptrFromInt(@as(usize, @bitCast(lp)));
+    const dpi = win.dpiForWindow(hwnd);
+    limits.min_track = .{ .x = win.px(width, dpi), .y = win.px(height, dpi) };
+}
+
+fn controlId(raw: usize) ?Id {
+    const n: u16 = @truncate(raw);
+    if ((n >= @backingInt(Id.back) and n <= @backingInt(Id.status)) or
+        (n >= @backingInt(Id.player_title) and n <= @backingInt(Id.level))) return @fromBackingInt(@intCast(n));
+    return null;
+}
+
+var active: ?*App = null;
+
+fn mainProc(h: H, code: u32, wp: usize, lp: isize) callconv(.winapi) isize {
+    const app = active orelse return win.DefWindowProcW(h, code, wp, lp);
+    switch (code) {
+        0x0005 => {
+            app.layoutMain();
+            return 0;
+        },
+        0x0024 => {
+            minimum(h, lp, 570, 430);
+            return 0;
+        },
+        0x002b => if (lp != 0 and app.main_ready) {
+            const item: *const win.DrawItem = @ptrFromInt(@as(usize, @bitCast(lp)));
+            if (item.id == @backingInt(Id.items)) {
+                paintCard(app, item);
+                return 1;
+            }
+        },
+        0x0111 => if (app.main_ready) {
+            if (controlId(wp)) |id| app.mainCommand(id, @truncate(wp >> 16));
+            return 0;
+        },
+        0x0113 => if (wp == 1 and app.main_ready) {
+            app.tick();
+            return 0;
+        },
+        0x02e0 => {
+            dpiChanged(h, lp);
+            if (app.main_ready) {
+                app.main_fonts.apply(h, false);
+                app.layoutMain();
+            }
+            return 0;
+        },
+        0x0002 => {
+            app.main_ready = false;
+            _ = win.KillTimer(h, 1);
+            if (app.player) |player| _ = win.DestroyWindow(player);
+            app.main = null;
+            win.PostQuitMessage(0);
+            return 0;
+        },
+        else => {},
+    }
+    return win.DefWindowProcW(h, code, wp, lp);
+}
+
+fn playerProc(h: H, code: u32, wp: usize, lp: isize) callconv(.winapi) isize {
+    const app = active orelse return win.DefWindowProcW(h, code, wp, lp);
+    switch (code) {
+        0x0005 => {
+            app.layoutPlayer();
+            return 0;
+        },
+        0x0024 => {
+            minimum(h, lp, 560, 380);
+            return 0;
+        },
+        0x0006 => if (@as(u16, @truncate(wp)) == 0) {
+            app.pending_scrub = null;
+        },
+        0x0111 => if (app.player_ready) {
+            if (controlId(wp)) |id| app.playerCommand(id, @truncate(wp >> 16));
+            return 0;
+        },
+        0x0114 => if (app.player_ready and lp != 0) {
+            const slider: H = @ptrFromInt(@as(usize, @bitCast(lp)));
+            const event: u16 = @truncate(wp);
+            const raw = msg(slider, tb_pos, 0, 0);
+            if (slider == child(h, .volume)) {
+                if (event != 8) app.send(.{ .volume = @intCast(std.math.clamp(raw, 0, 100)) });
+            } else if (slider == child(h, .seek)) {
+                const p = app.currentPlayer();
+                const v: u128 = @intCast(std.math.clamp(raw, 0, 10000));
+                const next: u64 = @intCast(v * p.duration_ms / 10000);
+                if (event == 5) {
+                    app.pending_scrub = next;
+                    app.transport(true, p);
+                } else if (event != 8 or app.pending_scrub != null) app.performSeek(next);
+            }
+            return 0;
+        },
+        0x007b => if (app.player_ready and wp == @intFromPtr(child(h, .comments))) {
+            app.contextMenu(lp);
+            return 0;
+        },
+        0x02e0 => {
+            dpiChanged(h, lp);
+            if (app.player_ready) {
+                app.player_fonts.apply(h, true);
+                app.layoutPlayer();
+            }
+            return 0;
+        },
+        0x0002 => {
+            app.closePlayer();
+            return 0;
+        },
+        else => {},
+    }
+    return win.DefWindowProcW(h, code, wp, lp);
+}
+
+fn stageProc(h: H, code: u32, wp: usize, lp: isize) callconv(.winapi) isize {
+    if (active) |app| switch (code) {
+        0x000f => {
+            const p = app.currentPlayer();
+            const painted = app.surface.paint(h, p, app.track, app.prefs.danmaku);
+            if (painted and app.presented_revision != p.frame_revision and win.IsWindowVisible(h) != 0 and win.IsIconic(app.player) == 0) {
+                app.presented_revision = p.frame_revision;
+                if (app.host.on_presented) |callback| callback(app.host.context, p.ticket, p.frame_revision);
+            }
+            return 0;
+        },
+        0x0014 => return 1,
+        0x0201 => {
+            _ = win.SetFocus(h);
+            return 0;
+        },
+        0x0202 => {
+            app.playerCommand(.pause, 0);
+            return 0;
+        },
+        else => {},
+    };
+    return win.DefWindowProcW(h, code, wp, lp);
+}
+
+fn register(name: win.Z, proc: win.Proc, brush: H) !void {
+    const wc: win.Class = .{ .instance = win.GetModuleHandleW(null), .name = name, .proc = proc, .cursor = win.LoadCursorW(null, 32512), .background = brush };
+    if (win.RegisterClassW(&wc) == 0) return error.RegisterWindowClass;
+}
+
+fn top(class: win.Z, title: win.Z, width: i32, height: i32) H {
+    return win.CreateWindowExW(0x10000, class, title, window_style, std.math.minInt(i32), std.math.minInt(i32), width, height, null, null, win.GetModuleHandleW(null), null);
+}
+
+pub fn run(host: model.Host) !void {
+    if (active != null) return error.AlreadyRunning;
+    var app: App = .{ .host = host, .prefs = host.initial_preferences };
+    try app.history.go(a, .{});
+    defer app.history.deinit(a);
+    defer a.free(app.video_id);
+    defer app.main_fonts.deinit();
+    active = &app;
+    defer active = null;
+    win.enableDpi();
+    if (win.InitCommonControlsEx(&.{}) == 0) return error.CommonControls;
+    const instance = win.GetModuleHandleW(null);
+    try register(main_class, mainProc, win.GetSysColorBrush(15));
+    defer _ = win.UnregisterClassW(main_class, instance);
+    try register(player_class, playerProc, win.GetSysColorBrush(15));
+    defer _ = win.UnregisterClassW(player_class, instance);
+    try register(stage_class, stageProc, null);
+    defer _ = win.UnregisterClassW(stage_class, instance);
+    app.main = top(main_class, w("Niconico Desktop Zig"), 1024, 690) orelse return error.CreateWindow;
+    defer if (app.main) |h| {
+        _ = win.DestroyWindow(h);
+    };
+    try app.createMainControls();
+    app.main_ready = true;
+    app.main_fonts.apply(app.main, false);
+    app.load();
+    app.timer(120);
+    if (app.poll_interval == 0) return error.CreateTimer;
+    _ = win.ShowWindow(app.main, 5);
+    _ = win.UpdateWindow(app.main);
+    _ = win.SetFocus(child(app.main, .query));
+    var m: win.Msg = undefined;
+    while (true) {
+        const result = win.GetMessageW(&m, null, 0, 0);
+        if (result < 0) return error.WindowMessages;
+        if (result == 0) return;
+        const in_player = app.player != null and (m.hwnd == app.player or win.IsChild(app.player, m.hwnd) != 0);
+        if (preTranslate(&app, &m, in_player)) continue;
+        const target = if (in_player) app.player else app.main;
+        // IsDialogMessage supplies native tab traversal and button activation.
+        // Let an IME consume Enter when the candidate selection is still open.
+        const composing = !in_player and m.message == 0x100 and m.wp == 0x0d and
+            m.hwnd == child(app.main, .query) and imeComposing(m.hwnd);
+        if (!composing and win.IsDialogMessageW(target, &m) != 0) continue;
+        _ = win.TranslateMessage(&m);
+        _ = win.DispatchMessageW(&m);
+    }
+}
