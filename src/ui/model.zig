@@ -40,13 +40,13 @@ pub fn input(raw: []const u8, by_tag: bool, sort: Sort, asc: bool) ?Route {
     const count = std.unicode.utf8CountCodepoints(key) catch return null;
     if (count > 500) return null;
     for (key) |byte| if (std.ascii.isControl(byte)) return null;
+    const looks_like_url = std.mem.indexOf(u8, key, "://") != null or std.mem.startsWith(u8, key, "//");
     if (by_tag) {
-        if (std.mem.indexOf(u8, key, "://") != null) return null;
+        if (looks_like_url) return null;
         return .{ .kind = .tag, .key = key, .sort = sort, .ascending = asc };
     }
     if (videoId(key)) return .{ .kind = .video, .key = key };
-    if (std.ascii.startsWithIgnoreCase(key, "https://") or std.ascii.startsWithIgnoreCase(key, "http://"))
-        return .{ .kind = .link, .key = key };
+    if (looks_like_url) return .{ .kind = .link, .key = key };
     return .{ .kind = .keyword, .key = key, .sort = sort, .ascending = asc };
 }
 
@@ -234,7 +234,7 @@ pub const Action = union(enum) {
     preferences: Preferences,
 };
 
-/// All callbacks run serially on the UI thread, including when a callback
+/// Callbacks on context run serially on the UI thread, including when a callback
 /// causes synchronous Win32 messages. dispatch must copy any strings it keeps
 /// after returning and queue slow work. A poll result and its nested slices
 /// remain immutable until entry into the next poll, including across dispatch.
@@ -244,6 +244,12 @@ pub const Host = struct {
     dispatch: *const fn (*anyopaque, Action) void,
     poll: *const fn (*anyopaque) Snapshot,
     initial_preferences: Preferences = .{},
+    /// A host without media playback can still open public comments and metadata.
+    can_play_media: bool = true,
+    /// Pure navigation policy, evaluated before history during window input.
+    /// It may run during a nested message and must not enter the host or UI.
+    /// History copies the returned key immediately.
+    prepare_route: ?*const fn (std.mem.Allocator, Route) anyerror!Route = null,
     /// Called once per frame revision after a visible stage blit and EndPaint.
     on_presented: ?*const fn (context: *anyopaque, ticket: u64, frame_revision: u64) void = null,
 };

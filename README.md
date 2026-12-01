@@ -1,6 +1,6 @@
 # Niconico Desktop Zig
 
-Windows 10/11 x64 向けの非公式ニコニコデスクトップクライアントを Zig で開発しています。この統合ブランチには、ゲスト向けのニコニコ連携コマンドと、映像・音声の受け渡しを調べる自己診断があります。画面での操作と実動画の再生は開発中です。[MyGo 版との機能照合](docs/parity.md)
+Windows 10/11 x64 向けの非公式ニコニコデスクトップクライアントを Zig で開発しています。このブランチでは、ゲストの検索・公開一覧・動画詳細・コメントをネイティブ画面から開けます。「コメントを開く」で別窓に公開コメントを表示します。映像・音声のデコーダー接続は開発中です。[MyGo 版との機能照合](docs/parity.md)
 
 ## ビルドと自己診断
 
@@ -16,6 +16,8 @@ zig build -Doptimize=ReleaseSafe
 最後のコマンドは小さな合成映像フレーム、PCM 音声、異なる時間軸の表示時刻を照合し、成功すると `Media interface self-test passed.` と出力します。オプションは `--help`、開発版の番号は `--version` で確認できます。
 
 Linux でも `zig build run -- --self-test` と `zig build test` を実行できます。Windows 用にクロスビルドするコマンドは `zig build -Dtarget=x86_64-windows -Doptimize=ReleaseSafe` です。GitHub Actions の Windows ジョブは x64 の実行ファイルを実際に起動した後、ZIP と SHA-256 を成果物に格納します。
+
+Windows では `NiconicoDesktopZig.exe` を起動するとブラウザー画面が開きます。検索欄にキーワード・完全一致タグ・動画 ID・対応する公式 URL を入力できます。公開一覧は投稿者や動画詳細のリンクからも開けます。`zig build guest-ui-smoke` は合成応答を使い、Windows では実際の画面で検索からコメントまでを確認します。[ゲスト画面の仕組みと検証](docs/guest-ui.md)
 
 ## 公開データを調べる
 

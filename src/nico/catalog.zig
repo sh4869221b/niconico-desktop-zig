@@ -902,7 +902,7 @@ test "expired login can use public search, authorization and rate-limit failures
     } };
     const query: Search = .{ .term = "sky", .sort = .views };
     try std.testing.expectEqual(Source.public, (try search(a, &expired, query)).source);
-    for ([_]anyerror{ error.AccessDenied, error.RateLimited, error.Canceled }) |failure| {
+    for ([_]anyerror{ error.AccessDenied, error.ProxyRefused, error.RateLimited, error.Canceled }) |failure| {
         for ([_]bool{ false, true }) |signed| {
             var stopped: FixtureClient = .{ .session = signed, .exchanges = &.{.{ .path = search_endpoint, .signed = signed, .failure = failure }} };
             try std.testing.expectError(failure, search(a, &stopped, query));

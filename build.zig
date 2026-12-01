@@ -25,6 +25,7 @@ pub fn build(b: *std.Build) void {
     const options = b.addOptions();
     options.addOption([]const u8, "version", package.version);
     app.addOptions("build_options", options);
+    if (target.result.os.tag == .windows) linkWindowsView(app);
 
     const exe = b.addExecutable(.{ .name = "NiconicoDesktopZig", .root_module = app });
     b.installArtifact(exe);
@@ -45,11 +46,17 @@ pub fn build(b: *std.Build) void {
     b.step("guest-smoke", "Check the guest client with fixtures or an explicit live request budget").dependOn(&guest_check.step);
 
     const tests = b.addRunArtifact(b.addTest(.{ .root_module = core }));
-    const service_tests = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
-        .root_source_file = b.path("src/nico/cli.zig"),
+    const service_tests = b.addRunArtifact(b.addTest(.{ .root_module = app }));
+    const ui_fixture_module = b.createModule(.{
+        .root_source_file = b.path("src/guest_ui_smoke.zig"),
         .target = target,
         .optimize = optimize,
-    }) }));
+        .imports = &.{.{ .name = "playback_contract", .module = core }},
+    });
+    if (target.result.os.tag == .windows) linkWindowsView(ui_fixture_module);
+    const ui_fixture = b.addRunArtifact(b.addExecutable(.{ .name = "guest-ui-smoke", .root_module = ui_fixture_module }));
+    ui_fixture.expectStdOutEqual("Guest UI integration passed.\n");
+    b.step("guest-ui-smoke", "Test guest navigation with generated responses, using native controls on Windows").dependOn(&ui_fixture.step);
     const smoke = b.addRunArtifact(exe);
     smoke.addArg("--self-test");
     smoke.expectStdOutEqual("Media interface self-test passed.\n");
@@ -65,4 +72,9 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&smoke.step);
     test_step.dependOn(&guest_help.step);
     test_step.dependOn(&guest_fixture.step);
+    test_step.dependOn(&ui_fixture.step);
+}
+
+fn linkWindowsView(module: *std.Build.Module) void {
+    for ([_][]const u8{ "user32", "gdi32", "comctl32", "imm32" }) |name| module.linkSystemLibrary(name, .{});
 }
