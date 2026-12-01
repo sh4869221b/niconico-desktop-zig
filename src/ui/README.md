@@ -8,7 +8,7 @@ Windows の起動処理で `try ui.run(host)` を呼びます。`ui` のルー�
 
 - `model.Host.dispatch` はキーワード・タグ検索、動画 ID、公式 URL、一覧のページや並べ替え、登録、履歴、ログイン、プレーヤー操作をアプリのコントローラーへ渡します。文字列はコールバック内でコピーし、通信やデコードはワーカーに渡します。URL の許可先判定はサービス側の責務です。ページ番号は 1 始まりです。
 - `Host.poll` は新しい `model.Snapshot` を UI スレッドへ返します。返したスライスは、途中で `dispatch` が呼ばれても、次の `poll` までは有効かつ読み取り専用とします。ページ結果と開いた動画には各リクエストの `ticket` を付けます。カタログ・動画のメタデータを変更するたびに `revision` を、新しいフレームを渡すたびに `frame_revision` を更新します。
-- 結果・登録・履歴・シリーズ・関連タグ・投稿者リンクは `Page.items` の `Card.target` に設定します。動画詳細では `Page.summary` と `Page.video_id` を設定します。保存と認証、設定や NG のディスク永続化はコントローラーが扱います。起動時の設定は `Host.initial_preferences` に渡します。
+- 結果・登録・履歴・シリーズ・関連タグ・投稿者リンクは `Page.items` の `Card.target` に設定します。ゲストの一覧で `kind == .unavailable` の行は同じ位置に残し、`target = null` を渡します。取得した `masked` フラグを `Card.masked` に渡すとサムネイル欄に「非表示」と表示します。動画詳細では `Page.summary` と正規の `Page.video_id` を設定します。保存と認証、設定や NG のディスク永続化はコントローラーが扱います。起動時の設定は `Host.initial_preferences` に渡します。
 - `Player.position_ms` はメディアの確定再生時刻です。プレーヤーはこの時刻の弾幕を描きます。時刻・状態・音量は操作を受けたコントローラーが更新します。音声出力もコントローラー側に接続します。フレームを `null` にすると準備状態や再生エラーの `status` を表示します。
 - `pixels.Buffer.convert` は `playback_contract.VideoFrame` の独立した各平面とストライドを検査し、8 bit YUV 4:2:0 を表示用 BGRA に変換します。入力の色特性に合わせて BT.601 / BT.709 と limited / full を指定します。出力はバッファーが所有するため、表示中に再利用するときはスナップショットの寿命に合わせてダブルバッファー等を使います。
 - コメントの `position_ms` は先頭からのミリ秒です。`Author.video` を空にしたアカウント ID は動画をまたいで一致します。匿名 ID には動画 ID を設定します。NG リストを更新したら `Player.blocked` と `revision` を更新すると一覧と弾幕が同時に変わります。

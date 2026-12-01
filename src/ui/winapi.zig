@@ -175,6 +175,7 @@ pub fn color(rgb: u24) u32 {
     return @as(u32, rgb & 0xff00) | (@as(u32, rgb) >> 16) | (@as(u32, rgb & 0xff) << 16);
 }
 pub fn text(dc: H, units: []const u16, rect: *Rect, flags: u32) void {
+    if (units.len == 0) return;
     _ = DrawTextW(dc, units.ptr, @intCast(@min(units.len, std.math.maxInt(i32))), rect, flags | 0x800);
 }
 pub extern "user32" fn MessageBoxW(H, Z, Z, u32) callconv(.winapi) i32;

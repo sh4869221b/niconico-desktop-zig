@@ -16,8 +16,7 @@ const key = test_win.key;
 const painted = test_win.painted;
 const Counts = test_win.Counts;
 
-const Phase = enum { home, results, detail, player, hidden, paused, muted, seek, comment, reopened_detail, reused, closed, done };
-const cards = [_]model.Card{.{ .title = "検索で見つかった動画", .subtitle = "2026-01-01", .target = .{ .kind = .video, .key = "sm9" } }};
+const Phase = enum { home, tag, results, unavailable, masked, detail, player, hidden, paused, muted, seek, comment, reopened_detail, reused, closed, done };
 const comments = [_]model.Comment{
     .{ .position_ms = 0, .text = "赤 TEST", .commands = &.{ "ue", "red", "big" } },
     .{ .position_ms = 8000, .text = "次の時刻", .author = .{ .id = "test-user" } },
@@ -28,10 +27,16 @@ const Harness = struct {
     deadline: u64,
     snap: model.Snapshot = .{},
     frame: model.Frame,
+    cards: [3]model.Card = .{
+        .{ .title = "検索で見つかった動画", .subtitle = "2026-01-01", .target = .{ .kind = .video, .key = "sm9" } },
+        .{ .title = "利用できない動画" },
+        .{ .title = "サムネイルの表示制限", .target = .{ .kind = .video, .key = "sm11" }, .masked = true },
+    },
     original_player: win.H = null,
     opens: u32 = 0,
     closes: u32 = 0,
     keyword_seen: bool = false,
+    tag_seen: bool = false,
     counts: Counts = .{},
     failed: bool = false,
 
@@ -56,13 +61,33 @@ const Harness = struct {
         const play = window(win.w("NiconicoDesktopZig.Player"));
         switch (self.phase) {
             .home => {
+                _ = win.SetWindowTextW(child(browser, .query), win.w("SM9"));
+                click(browser, .tag);
+                self.step(.tag);
+            },
+            .tag => if (self.tag_seen) {
                 _ = win.SetWindowTextW(child(browser, .query), win.w("初音ミク"));
                 key(child(browser, .query), 0x0d);
                 self.step(.results);
             },
-            .results => if (self.keyword_seen and win.SendMessageW(child(browser, .items), 0x18b, 0, 0) == 1) {
-                _ = win.SendMessageW(child(browser, .items), 0x186, 0, 0);
+            .results => if (self.keyword_seen and win.SendMessageW(child(browser, .items), 0x18b, 0, 0) == self.cards.len) {
+                const list = child(browser, .items);
+                _ = win.SendMessageW(list, 0x186, 0, 0);
+                key(list, 0x28);
+                self.step(.unavailable);
+            },
+            .unavailable => if (win.SendMessageW(child(browser, .items), 0x188, 0, 0) == 1) {
+                if (win.IsWindowEnabled(child(browser, .details)) != 0 or win.IsWindowEnabled(child(browser, .play)) != 0) self.failed = true;
                 key(child(browser, .items), 0x0d);
+                key(child(browser, .items), 0x28);
+                self.step(.masked);
+            },
+            .masked => if (win.SendMessageW(child(browser, .items), 0x188, 0, 0) == 2) {
+                const list = child(browser, .items);
+                const counts = painted(list) catch return self.snap;
+                if (counts.video != 0) self.failed = true;
+                key(list, 0x24);
+                key(list, 0x0d);
                 self.step(.detail);
             },
             .detail => if (std.mem.eql(u8, self.snap.page.video_id, "sm9") and win.IsWindowEnabled(child(browser, .play)) != 0) {
@@ -99,7 +124,7 @@ const Harness = struct {
                 self.step(.comment);
             },
             .comment => if (self.snap.player.paused and self.snap.player.position_ms == 8000) {
-                _ = win.SetWindowTextW(child(browser, .query), win.w("sm10"));
+                _ = win.SetWindowTextW(child(browser, .query), win.w("SM10"));
                 click(browser, .search);
                 self.step(.reopened_detail);
             },
@@ -126,10 +151,11 @@ const Harness = struct {
             .browse => |b| {
                 self.snap.page = .{ .ticket = b.ticket, .revision = 1, .state = .ready };
                 switch (b.route.kind) {
+                    .tag => self.tag_seen = std.mem.eql(u8, b.route.key, "SM9"),
                     .keyword => {
                         self.keyword_seen = std.mem.eql(u8, b.route.key, "初音ミク");
                         self.snap.page.title = "検索結果";
-                        self.snap.page.items = &cards;
+                        self.snap.page.items = &self.cards;
                     },
                     .video => {
                         self.snap.page.title = "動画の詳細";
@@ -180,6 +206,7 @@ pub fn main() !void {
     var buffer: pixels.Buffer = .{};
     defer buffer.deinit(std.heap.page_allocator);
     var harness: Harness = .{ .deadline = GetTickCount64() + 15000, .frame = try buffer.convert(std.heap.page_allocator, frame, .bt601, .limited) };
+    harness.cards[2].thumbnail = harness.frame;
     try windows.run(.{ .context = &harness, .dispatch = Harness.dispatch, .poll = Harness.poll });
     if (harness.failed or harness.phase != .done) return error.UISmokeFailed;
     std.debug.print("UI smoke passed. Blue frame pixels {d}, red comment pixels {d}, opens {d}, closes {d}.\n", .{

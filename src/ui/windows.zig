@@ -244,24 +244,24 @@ const App = struct {
         if (model.input(text, by_tag, self.prefs.sort, self.prefs.ascending)) |r| self.go(r) else _ = win.SetFocus(field);
     }
 
-    fn selectedCard(self: *App) ?model.Card {
+    fn selectedTarget(self: *App) ?model.Route {
         const i = msg(child(self.main, .items), lb_selection, 0, 0);
         const items = self.currentPage().items;
         if (i < 0 or @as(usize, @intCast(i)) >= items.len) return null;
-        return items[@intCast(i)];
+        return items[@intCast(i)].target;
     }
 
     fn playable(self: *App) ?[]const u8 {
         const r = self.history.current().route;
-        if (r.kind == .video) return r.key;
         const page = self.currentPage();
         if (page.video_id.len > 0) return page.video_id;
-        if (self.selectedCard()) |card| if (card.target.kind == .video) return card.target.key;
+        if (r.kind == .video) return r.key;
+        if (self.selectedTarget()) |target| if (target.kind == .video) return target.key;
         return null;
     }
 
     fn selection(self: *App) void {
-        enabled(self.main, .details, self.selectedCard() != null);
+        enabled(self.main, .details, self.selectedTarget() != null);
         enabled(self.main, .play, self.playable() != null);
     }
 
@@ -718,7 +718,7 @@ const App = struct {
     fn mainCommand(self: *App, id: Id, code: u16) void {
         if (id == .items) {
             if (code == 2) {
-                if (self.selectedCard()) |card| self.go(card.target);
+                if (self.selectedTarget()) |target| self.go(target);
             } else if (code == 1) self.selection();
             return;
         }
@@ -766,7 +766,7 @@ const App = struct {
                 self.go(dest);
             },
             .order => self.setSort(r.sort, !r.ascending),
-            .details => if (self.selectedCard()) |card| self.go(card.target),
+            .details => if (self.selectedTarget()) |target| self.go(target),
             .play => if (self.playable()) |key| self.openPlayer(key),
             .settings => self.settings(),
             else => {},
@@ -888,17 +888,23 @@ fn paintCard(app: *App, item: *const win.DrawItem) void {
     const card = page.items[item.item];
     const dpi = win.dpiForWindow(item.hwnd);
     const pad = win.px(6, dpi);
-    var x = item.rect.left + pad;
-    if (card.thumbnail) |image| if (image.valid()) {
-        const r: model.Rect = .{ .x = x, .y = item.rect.top + pad, .w = win.px(86, dpi), .h = item.rect.bottom - item.rect.top - pad * 2 };
-        _ = render.frame(item.dc, r.fit(image.width, image.height), image);
-        x += r.w + pad;
-    };
     const state = win.SaveDC(item.dc);
     defer _ = win.RestoreDC(item.dc, state);
     _ = win.SetBkMode(item.dc, 1);
-    _ = win.SetTextColor(item.dc, win.GetSysColor(if (selected) 14 else 8));
     _ = win.SelectObject(item.dc, app.main_fonts.normal);
+    var x = item.rect.left + pad;
+    const thumb: model.Rect = .{ .x = x, .y = item.rect.top + pad, .w = win.px(86, dpi), .h = item.rect.bottom - item.rect.top - pad * 2 };
+    if (card.masked) {
+        var box: win.Rect = .{ .left = thumb.x, .top = thumb.y, .right = thumb.x + thumb.w, .bottom = thumb.y + thumb.h };
+        _ = win.FillRect(item.dc, &box, win.GetSysColorBrush(15));
+        _ = win.SetTextColor(item.dc, win.GetSysColor(18));
+        win.text(item.dc, w("非表示"), &box, 0x25);
+        x += thumb.w + pad;
+    } else if (card.visibleThumbnail()) |image| {
+        _ = render.frame(item.dc, thumb.fit(image.width, image.height), image);
+        x += thumb.w + pad;
+    }
+    _ = win.SetTextColor(item.dc, win.GetSysColor(if (selected) 14 else if (card.target == null) 17 else 8));
     var r: win.Rect = .{ .left = x, .top = item.rect.top + pad, .right = item.rect.right - pad, .bottom = item.rect.bottom - pad };
     if (std.unicode.utf8ToUtf16LeAlloc(a, card.title)) |s| {
         defer a.free(s);
@@ -978,11 +984,11 @@ fn preTranslate(app: *App, m: *win.Msg, is_player: bool) bool {
             if (hit >= 0 and hit >> 16 == 0 and @as(usize, @intCast(hit)) < app.currentPage().items.len) {
                 const card = app.currentPage().items[@intCast(hit)];
                 const x: u16 = @truncate(@as(usize, @bitCast(m.lp)));
-                if (card.target.kind == .video and card.thumbnail != null and card.thumbnail.?.valid() and x < win.px(98, win.dpiForWindow(h))) {
-                    app.openPlayer(card.target.key);
+                if (card.target) |target| if (target.kind == .video and card.visibleThumbnail() != null and x < win.px(98, win.dpiForWindow(h))) {
+                    app.openPlayer(target.key);
                     // The listbox still needs its button-up to release capture.
                     return false;
-                }
+                };
             }
         }
         if (!down) return false;

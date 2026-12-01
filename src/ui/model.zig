@@ -20,14 +20,14 @@ pub const Route = struct {
 
     pub fn eql(a: Route, b: Route) bool {
         return a.kind == b.kind and a.page == b.page and a.sort == b.sort and
-            a.ascending == b.ascending and std.mem.eql(u8, a.key, b.key);
+            a.ascending == b.ascending and (if (a.kind == .video) std.ascii.eqlIgnoreCase(a.key, b.key) else std.mem.eql(u8, a.key, b.key));
     }
 };
 
 fn videoId(s: []const u8) bool {
-    if (s.len < 3) return false;
+    if (s.len < 3 or s.len > 22) return false;
     const prefix = s[0..2];
-    if (!(std.mem.eql(u8, prefix, "sm") or std.mem.eql(u8, prefix, "nm") or std.mem.eql(u8, prefix, "so"))) return false;
+    if (!(std.ascii.eqlIgnoreCase(prefix, "sm") or std.ascii.eqlIgnoreCase(prefix, "nm") or std.ascii.eqlIgnoreCase(prefix, "so"))) return false;
     for (s[2..]) |c| if (!std.ascii.isDigit(c)) return false;
     return true;
 }
@@ -36,11 +36,18 @@ fn videoId(s: []const u8) bool {
 /// route resolver. This view never opens an arbitrary address in a web control.
 pub fn input(raw: []const u8, by_tag: bool, sort: Sort, asc: bool) ?Route {
     const key = std.mem.trim(u8, raw, " \r\n\t");
-    if (key.len == 0) return null;
+    if (key.len == 0 or std.mem.eql(u8, key, ".") or std.mem.eql(u8, key, "..")) return null;
+    const count = std.unicode.utf8CountCodepoints(key) catch return null;
+    if (count > 500) return null;
+    for (key) |byte| if (std.ascii.isControl(byte)) return null;
+    if (by_tag) {
+        if (std.mem.indexOf(u8, key, "://") != null) return null;
+        return .{ .kind = .tag, .key = key, .sort = sort, .ascending = asc };
+    }
     if (videoId(key)) return .{ .kind = .video, .key = key };
     if (std.ascii.startsWithIgnoreCase(key, "https://") or std.ascii.startsWithIgnoreCase(key, "http://"))
         return .{ .kind = .link, .key = key };
-    return .{ .kind = if (by_tag) .tag else .keyword, .key = key, .sort = sort, .ascending = asc };
+    return .{ .kind = .keyword, .key = key, .sort = sort, .ascending = asc };
 }
 
 pub const Visit = struct { route: Route, selected: i32 = -1, top: i32 = 0 };
@@ -70,6 +77,7 @@ pub const History = struct {
         // Allocate before dropping forward history. Handles aliases of old routes.
         const owned = try a.dupe(u8, r.key);
         errdefer a.free(owned);
+        if (r.kind == .video) _ = std.ascii.lowerString(owned, owned);
         try h.visits.ensureUnusedCapacity(a, 1);
         if (h.visits.items.len != 0) {
             for (h.visits.items[h.index + 1 ..]) |v| a.free(v.route.key);
@@ -142,8 +150,16 @@ pub const Comment = struct {
 pub const Card = struct {
     title: []const u8,
     subtitle: []const u8 = "",
-    target: Route,
+    /// Unavailable rows retain their title and list position, with no action.
+    target: ?Route = null,
     thumbnail: ?Frame = null,
+    masked: bool = false,
+
+    pub fn visibleThumbnail(card: Card) ?Frame {
+        if (card.masked) return null;
+        const image = card.thumbnail orelse return null;
+        return if (image.valid()) image else null;
+    }
 };
 
 pub const Load = enum { idle, loading, ready, failed };
@@ -243,12 +259,25 @@ test "navigation owns query text, keeps return focus and prunes forward history"
 
 test "input and seek boundaries" {
     try std.testing.expect(input(" \t ", false, .popular, false) == null);
-    try std.testing.expectEqual(Kind.video, input(" sm9 ", true, .posted, true).?.kind);
+    try std.testing.expectEqual(Kind.tag, input(" SM9 ", true, .posted, true).?.kind);
+    try std.testing.expectEqual(Kind.video, input(" SM9 ", false, .posted, true).?.kind);
+    try std.testing.expect(input("https://nico.ms/sm9", true, .popular, false) == null);
     try std.testing.expectEqual(Kind.keyword, input("sm9x", false, .posted, true).?.kind);
     try std.testing.expectEqual(Kind.link, input("https://nico.ms/sm9", false, .popular, false).?.kind);
     try std.testing.expectEqual(@as(u64, 6234), seekRelative(1234, 8000, 5000));
     try std.testing.expectEqual(@as(u64, 0), seekRelative(1234, 8000, -5000));
     try std.testing.expectEqual(@as(u64, 8000), seekRelative(8000, 8000, 5000));
+}
+
+test "typed video identifiers have a canonical route while tag casing is retained" {
+    var h: History = .{};
+    defer h.deinit(std.testing.allocator);
+    try h.go(std.testing.allocator, input("NM12", false, .popular, false).?);
+    try h.go(std.testing.allocator, input("nm12", false, .popular, false).?);
+    try std.testing.expectEqual(@as(usize, 1), h.visits.items.len);
+    try std.testing.expectEqualStrings("nm12", h.current().route.key);
+    try h.go(std.testing.allocator, input("NM12", true, .popular, false).?);
+    try std.testing.expectEqualStrings("NM12", h.current().route.key);
 }
 
 test "BGRA stride and letterboxing" {
