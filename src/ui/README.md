@@ -29,6 +29,9 @@ Windows の起動処理で `try ui.run(host)` を呼びます。`ui` のルー�
 ```powershell
 zig test src/ui/root.zig -O ReleaseSafe
 zig test -O ReleaseSafe --dep playback_contract '-Mroot=src/ui/pixels_test.zig' '-Mplayback_contract=src/integration/media.zig'
+zig test -O ReleaseSafe src/ui/window_regression_test.zig -luser32 -lgdi32 -lcomctl32 -limm32
 zig build-exe -target x86_64-windows-gnu -O ReleaseSafe -luser32 -lgdi32 -lcomctl32 -limm32 --dep playback_contract '-Mroot=src/ui/smoke.zig' '-Mplayback_contract=src/integration/media.zig' '-femit-bin=ui-smoke.exe'
 .\ui-smoke.exe
 ```
+
+`window_regression_test.zig` は Windows 上で実際の検索結果リストとプレーヤーを開きます。履歴に戻った際の選択・スクロールの復元、ホストのコールバック中に届く操作、シーク失敗後の表示、プレーヤーを閉じた際のタイマー間隔を検証します。

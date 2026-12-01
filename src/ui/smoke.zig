@@ -89,6 +89,7 @@ const Harness = struct {
     minimized_samples: [7]u64 = @splat(0),
     median_minimized_ms: u64 = 0,
     failed_ticket: u64 = 0,
+    failed_seek_pixels: ?usize = null,
     counts: Counts = .{},
     failed: bool = false,
 
@@ -218,10 +219,15 @@ const Harness = struct {
             },
             .fail_stream => {
                 self.failed_ticket = self.snap.player.ticket;
-                self.snap.player = .{ .ticket = self.failed_ticket, .state = .failed };
+                // The decoder failed before replacing the picture from the previous position.
+                self.snap.player.state = .failed;
+                self.snap.player.revision += 1;
                 self.step(.retry);
             },
             .retry => if (win.IsWindowVisible(child(play, .retry)) != 0) {
+                const counts = painted(child(play, .stage)) catch return self.snap;
+                self.failed_seek_pixels = counts.video;
+                if (counts.video != 0) return self.snap;
                 click(play, .retry);
                 self.step(.retried);
             },
@@ -335,7 +341,7 @@ const Harness = struct {
                 };
                 if (counts.video != 0) self.failed = true;
                 self.snap.player.position_ms = ms;
-                self.snap.player.frame_revision += 1;
+                if (self.phase != .comment) self.snap.player.frame_revision += 1;
             },
             else => {},
         }
@@ -361,13 +367,13 @@ pub fn main() !void {
     var harness: Harness = .{ .deadline = GetTickCount64() + 15000, .frame = image, .frame_bytes = buffer.pixels.items };
     harness.cards[2].thumbnail = harness.frame;
     try windows.run(.{ .context = &harness, .dispatch = Harness.dispatch, .poll = Harness.poll, .on_presented = Harness.presented });
-    if (harness.failed or harness.phase != .done or harness.closes != 2 or harness.mutes != 1) {
+    if (harness.failed or harness.phase != .done or harness.closes != 2 or harness.mutes != 1 or harness.failed_seek_pixels != 0) {
         std.debug.print("UI smoke failed at {s}, opens {d}, closes {d}, median minimized poll {d} ms.\n", .{
             @tagName(harness.phase), harness.opens, harness.closes, harness.median_minimized_ms,
         });
         return error.UISmokeFailed;
     }
-    std.debug.print("UI smoke passed. Blue frame pixels {d}, red comment pixels {d}, opens {d}, closes {d}, median minimized poll {d} ms.\n", .{
-        harness.counts.video, harness.counts.red, harness.opens, harness.closes, harness.median_minimized_ms,
+    std.debug.print("UI smoke passed. Blue frame pixels {d}, red comment pixels {d}, stale pixels after failed seek {d}, opens {d}, closes {d}, median minimized poll {d} ms.\n", .{
+        harness.counts.video, harness.counts.red, harness.failed_seek_pixels.?, harness.opens, harness.closes, harness.median_minimized_ms,
     });
 }
