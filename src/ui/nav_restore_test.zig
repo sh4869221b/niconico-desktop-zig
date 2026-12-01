@@ -5,8 +5,10 @@ const ui = @import("windows.zig");
 const model = @import("model.zig");
 const tw = @import("test_windows.zig");
 
-const Case = enum { restore, sort, deferred_sort, close };
+const Case = enum { restore, sort, deferred_sort, close, ng, ng_remove };
 const rows: [48]model.Card = @splat(.{ .title = "Synthetic row" });
+const authors = [_]model.Author{ .{ .id = "alpha" }, .{ .id = "beta" } };
+const reversed = [_]model.Author{ authors[1], authors[0] };
 threadlocal var current: ?*Fixture = null;
 
 fn command(h: win.H, id: ui.Id) void {
@@ -41,11 +43,15 @@ const Position = struct {
 const Fixture = struct {
     case: Case,
     page: model.Page = .{},
+    player: model.Player = .{},
     kind: model.Kind = .home,
     sort: model.Sort = .popular,
     browses: usize = 0,
     preferences: usize = 0,
     sort_inside_poll: bool = false,
+    ng_input: enum { none, once, twice, replace, remove } = .none,
+    removed: usize = 0,
+    wrong_author: bool = false,
     armed: bool = false,
     result: anyerror!void = error.TestDidNotRun,
 
@@ -57,6 +63,17 @@ const Fixture = struct {
                 f.kind = b.route.kind;
                 f.sort = b.route.sort;
                 f.page = .{ .ticket = b.ticket, .state = .loading };
+            },
+            .open_player => |p| f.player = .{
+                .ticket = p.ticket,
+                .state = .ready,
+                .revision = 7,
+                .comments = &.{.{ .position_ms = 0, .text = "comment" }},
+                .blocked = &authors,
+            },
+            .block => |b| {
+                f.removed += 1;
+                if (b.blocked or !b.author.eql(authors[1])) f.wrong_author = true;
             },
             .preferences => {
                 f.preferences += 1;
@@ -83,7 +100,20 @@ const Fixture = struct {
             f.sort_inside_poll = false;
             sortByViews(h);
         }
-        return .{ .page = f.page };
+        const input = f.ng_input;
+        f.ng_input = .none;
+        if (input != .none) {
+            const player = tw.window(win.w("NiconicoDesktopZig.Player"));
+            if (input == .remove) {
+                const list = tw.child(player, .comments);
+                _ = win.SendMessageW(player, 0x111, 0x20000 | @as(usize, @backingInt(ui.Id.comments)), win.pointer(list)); // LBN_DBLCLK
+            } else {
+                command(player, .manage);
+                if (input == .twice) command(player, .manage);
+                if (input == .replace) command(h, .play);
+            }
+        }
+        return .{ .page = f.page, .player = f.player };
     }
 
     fn finishLoad(f: *Fixture, h: win.H) void {
@@ -94,6 +124,7 @@ const Fixture = struct {
     }
 
     fn scenario(f: *Fixture, h: win.H) !void {
+        if (f.case == .ng or f.case == .ng_remove) return f.checkNg(h);
         _ = win.SetWindowTextW(tw.child(h, .query), win.w("original query"));
         command(h, .search);
         f.finishLoad(h);
@@ -106,17 +137,19 @@ const Fixture = struct {
             f.page.revision += 1;
             tick(h);
             try results.check(list);
+            const first_row: Position = .{ .selected = 27, .top = 0 };
+            try first_row.set(list);
             command(h, .refresh);
             tick(h);
             command(h, .refresh); // repeat while the list is still loading
             f.finishLoad(h);
-            try results.check(list);
+            try first_row.check(list);
             command(h, .saved);
             f.finishLoad(h);
             try saved.set(list);
             command(h, .back);
             f.finishLoad(h);
-            try results.check(list);
+            try first_row.check(list);
             command(h, .forward);
             f.finishLoad(h);
             try saved.check(list);
@@ -138,6 +171,45 @@ const Fixture = struct {
         command(h, .back);
         try std.testing.expectEqual(model.Kind.keyword, f.kind);
         try std.testing.expectEqual(model.Sort.popular, f.sort);
+    }
+
+    fn checkNg(f: *Fixture, h: win.H) !void {
+        _ = win.SetWindowTextW(tw.child(h, .query), win.w("sm9"));
+        command(h, .search);
+        command(h, .play);
+        tick(h);
+        const player = tw.window(win.w("NiconicoDesktopZig.Player")) orelse return error.MissingPlayer;
+        const list = tw.child(player, .comments);
+        try std.testing.expectEqual(@as(isize, 1), win.SendMessageW(list, 0x18b, 0, 0)); // LB_GETCOUNT
+        if (f.case == .ng) {
+            f.ng_input = .once;
+            tick(h);
+        } else command(player, .manage);
+        try std.testing.expectEqual(@as(isize, 2), win.SendMessageW(list, 0x18b, 0, 0));
+        try std.testing.expectEqual(@as(isize, 1), win.SendMessageW(list, 0x1a2, std.math.maxInt(usize), win.pointer(win.w("beta")))); // LB_FINDSTRINGEXACT
+        if (f.case == .ng_remove) {
+            _ = win.SendMessageW(list, 0x186, 1, 0); // select displayed beta
+            f.ng_input = .remove;
+            tick(h);
+            try std.testing.expectEqual(@as(usize, 1), f.removed);
+            f.player.blocked = &reversed;
+            f.player.revision += 1;
+            f.ng_input = .remove;
+            tick(h);
+            try std.testing.expectEqual(@as(usize, 1), f.removed);
+            try std.testing.expect(!f.wrong_author);
+            return;
+        }
+        f.ng_input = .twice;
+        tick(h);
+        try std.testing.expectEqual(@as(isize, 2), win.SendMessageW(list, 0x18b, 0, 0));
+        const ticket = f.player.ticket;
+        f.ng_input = .replace;
+        tick(h);
+        tick(h);
+        try std.testing.expect(f.player.ticket != ticket);
+        try std.testing.expectEqual(@as(isize, 1), win.SendMessageW(list, 0x18b, 0, 0));
+        try std.testing.expect(win.IsWindowEnabled(tw.child(player, .follow)) != 0);
     }
 };
 
@@ -165,5 +237,5 @@ pub fn run() !void {
         };
     }
     if (failure) |err| return err;
-    std.debug.print("Browser navigation passed: loading, refresh, back/forward, nested sort and close.\n", .{});
+    std.debug.print("Browser navigation and NG list passed. Restored selection 27 and top row 0. Two blocked authors survived the same revision. A reordered list discarded the old selection.\n", .{});
 }

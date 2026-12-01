@@ -1,6 +1,6 @@
 const builtin = @import("builtin");
 
-test "browser history and ordering survive callbacks and asynchronous page loads" {
+test "native lists restore browser history and show blocked authors across callbacks" {
     if (builtin.os.tag != .windows) return error.SkipZigTest;
     try @import("nav_restore_test.zig").run();
 }

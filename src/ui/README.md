@@ -34,4 +34,4 @@ zig build-exe -target x86_64-windows-gnu -O ReleaseSafe -luser32 -lgdi32 -lcomct
 .\ui-smoke.exe
 ```
 
-`window_regression_test.zig` は Windows 上で実際の検索結果リストとプレーヤーを開きます。履歴に戻った際の選択・スクロールの復元、ホストのコールバック中に届く操作、シーク失敗後の表示、プレーヤーを閉じた際のタイマー間隔を検証します。
+`window_regression_test.zig` は Windows 上で実際の検索結果リストとプレーヤーを開きます。選択行が画面外でも履歴の先頭表示位置を復元できること、ホストのコールバック中に続けて届く操作とNG管理の一覧、シーク失敗後の表示を検証します。描画がきっかけでプレーヤーを閉じた場合は、ブラウザーのタイマー間隔も確認します。
