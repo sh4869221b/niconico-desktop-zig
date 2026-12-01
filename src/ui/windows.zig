@@ -169,7 +169,29 @@ const Fonts = struct {
 };
 
 const App = struct {
-    const Deferred = struct { action: model.Action, player_ticket: u64 };
+    const PlayerInput = union(enum) {
+        pause,
+        mute,
+        retry,
+        volume: u8,
+        seek_to: u64,
+        seek_by: i32,
+        seek_end,
+        seek_slider: struct { fraction: u16, phase: enum { preview, commit, end } },
+        cancel_scrub,
+
+        fn commitsSeek(input: PlayerInput) bool {
+            return switch (input) {
+                .seek_to, .seek_by, .seek_end => true,
+                .seek_slider => |slider| slider.phase == .commit,
+                else => false,
+            };
+        }
+    };
+    const Deferred = struct {
+        payload: union(enum) { action: model.Action, input: PlayerInput },
+        player_ticket: u64,
+    };
     const Presentation = struct { ticket: u64, revision: u64 };
 
     host: model.Host,
@@ -189,12 +211,13 @@ const App = struct {
     deferred_actions: std.ArrayList(Deferred) = .empty,
     action_strings: std.heap.ArenaAllocator = .init(a),
     deferred_close: bool = false,
+    sort_page_ticket: ?u64 = null,
     emergency_seek: ?Deferred = null,
     deferred_presentation: ?Presentation = null,
     action_memory_failed: bool = false,
     page_ticket: u64 = 0,
     player_ticket: u64 = 0,
-    page_revision: ?u64 = null,
+    rendered_page: ?struct { revision: u64, state: model.Load } = null,
     player_revision: ?u64 = null,
     presented_revision: ?u64 = null,
     pre_seek_revision: ?u64 = null,
@@ -220,14 +243,14 @@ const App = struct {
             self.deferred_close = true;
             return;
         }
-        var event: Deferred = .{ .player_ticket = self.player_ticket, .action = command };
+        var event: Deferred = .{ .player_ticket = self.player_ticket, .payload = .{ .action = command } };
         if (command == .seek_ms) self.emergency_seek = null;
-        event.action = self.ownAction(command) catch {
+        event.payload.action = self.ownAction(command) catch {
             self.deferFailed(event);
             return;
         };
         if (outermost) {
-            self.host.dispatch(self.host.context, event.action);
+            self.host.dispatch(self.host.context, event.payload.action);
         } else {
             self.deferred_actions.append(a, event) catch self.deferFailed(event);
         }
@@ -252,22 +275,47 @@ const App = struct {
     }
 
     fn deferFailed(self: *App, event: Deferred) void {
-        switch (event.action) {
-            .seek_ms => self.emergency_seek = event,
-            .open_player => self.deferred_close = true,
-            else => {},
+        switch (event.payload) {
+            .input => |input| {
+                if (input.commitsSeek() or (input == .seek_slider and input.seek_slider.phase == .end and self.emergency_seek == null))
+                    self.emergency_seek = event;
+            },
+            .action => |command| switch (command) {
+                .seek_ms => self.emergency_seek = event,
+                .open_player => self.deferred_close = true,
+                .preferences => self.sort_page_ticket = null,
+                else => {},
+            },
         }
         self.action_memory_failed = true;
     }
 
-    fn dispatchCurrent(self: *App, event: Deferred) void {
-        const current = switch (event.action) {
+    fn dispatchCurrent(self: *App, event: Deferred, input_state: *model.Player) void {
+        const command = switch (event.payload) {
+            .input => |input| blk: {
+                const s = self.snap orelse return;
+                if (!self.player_ready or event.player_ticket != self.player_ticket or s.player.ticket != event.player_ticket) return;
+                break :blk self.resolveInput(input_state.*, input) orelse return;
+            },
+            .action => |command| command,
+        };
+        const current = switch (command) {
             .open_player, .pause, .mute, .volume, .seek_ms, .block => self.player_ready and event.player_ticket == self.player_ticket,
             .browse => |b| self.main_ready and b.ticket == self.page_ticket,
             .login, .recheck_login => self.main_ready,
             else => true,
         };
-        if (current) self.host.dispatch(self.host.context, event.action);
+        if (current) {
+            // Consecutive toggles and relative seeks in this drain compose
+            // without treating requested changes as published player state.
+            switch (command) {
+                .pause => |v| input_state.paused = v,
+                .mute => |v| input_state.muted = v,
+                .seek_ms => |v| input_state.position_ms = v,
+                else => {},
+            }
+            self.host.dispatch(self.host.context, command);
+        }
     }
 
     // Win32 and COM can deliver synchronous messages inside any host callback.
@@ -275,6 +323,7 @@ const App = struct {
     // all queued commands for the old player before a new open can run.
     fn finishHostCall(self: *App) void {
         var i: usize = 0;
+        var input_state = self.currentPlayer();
         while (true) {
             if (self.deferred_close) {
                 self.deferred_close = false;
@@ -282,10 +331,21 @@ const App = struct {
             } else if (i < self.deferred_actions.items.len) {
                 const event = self.deferred_actions.items[i];
                 i += 1;
-                self.dispatchCurrent(event);
+                self.dispatchCurrent(event, &input_state);
+            } else if (self.sort_page_ticket) |ticket| {
+                self.sort_page_ticket = null;
+                // Preferences may synchronously navigate or close the browser,
+                // even when their dispatch was itself queued inside Host.poll.
+                if (self.main_ready and ticket == self.page_ticket) {
+                    var route = self.history.current().route;
+                    route.sort = self.prefs.sort;
+                    route.ascending = self.prefs.ascending;
+                    route.page = 1;
+                    self.go(route);
+                }
             } else if (self.emergency_seek) |event| {
                 self.emergency_seek = null;
-                self.dispatchCurrent(event);
+                self.dispatchCurrent(event, &input_state);
             } else if (self.deferred_presentation) |p| {
                 self.deferred_presentation = null;
                 const current = self.currentPlayer();
@@ -321,8 +381,27 @@ const App = struct {
         return .{ .state = .loading };
     }
 
+    fn stagePlayer(self: *App) model.Player {
+        var p = self.currentPlayer();
+        if (self.pre_seek_revision == p.frame_revision) {
+            p.frame = null;
+            if (p.state == .ready) p.state = .loading;
+        }
+        return p;
+    }
+
+    fn acceptSnapshot(self: *App, snapshot: model.Snapshot) void {
+        self.snap = if (self.main_ready) snapshot else null;
+        const before = self.pre_seek_revision orelse return;
+        const p = snapshot.player;
+        if (!self.player_ready or p.ticket != self.player_ticket or p.frame_revision == before) return;
+        const fresh = p.frame orelse return;
+        if (fresh.valid()) self.pre_seek_revision = null;
+    }
+
     fn rememberSelection(self: *App) void {
-        if (self.page_revision == null) return;
+        const rendered = self.rendered_page orelse return;
+        if (rendered.state != .ready) return;
         const v = self.history.current();
         const list = child(self.main, .items);
         v.selected = @intCast(msg(list, lb_selection, 0, 0));
@@ -331,10 +410,12 @@ const App = struct {
 
     fn load(self: *App) void {
         self.page_ticket += 1;
-        self.page_revision = null;
+        self.rendered_page = null;
+        const ticket = self.page_ticket;
         self.populatePage();
+        if (!self.main_ready or ticket != self.page_ticket) return;
         const route = self.history.current().route;
-        self.send(.{ .browse = .{ .ticket = self.page_ticket, .route = route } });
+        self.send(.{ .browse = .{ .ticket = ticket, .route = route } });
     }
 
     fn go(self: *App, destination: model.Route) void {
@@ -514,8 +595,10 @@ const App = struct {
         self.transport(true, .{});
         _ = win.ShowWindow(self.player, if (win.IsIconic(self.player) != 0) 9 else 5);
         _ = win.SetForegroundWindow(self.player);
-        self.send(.{ .open_player = .{ .ticket = self.player_ticket, .video_id = self.video_id, .resume_from = resume_from } });
-        self.timer(16);
+        const ticket = self.player_ticket;
+        const window = self.player;
+        self.send(.{ .open_player = .{ .ticket = ticket, .video_id = self.video_id, .resume_from = resume_from } });
+        if (self.player_ready and self.player_ticket == ticket and self.player == window) self.timer(16);
     }
 
     fn closePlayer(self: *App) void {
@@ -527,10 +610,11 @@ const App = struct {
         self.track = null;
         self.full = false;
         self.pending_scrub = null;
+        self.pre_seek_revision = null;
         self.player_fonts.deinit();
         self.player_ticket += 1;
-        if (was_ready) self.send(.close_player);
         self.timer(120);
+        if (was_ready) self.send(.close_player);
     }
 
     fn timer(self: *App, interval: u32) void {
@@ -653,11 +737,14 @@ const App = struct {
         _ = win.InvalidateRect(child(h, .stage), null, 0);
     }
 
-    fn setManual(self: *App) void {
+    fn setManual(self: *App) bool {
         if (self.prefs.follow and !self.manage_ng) {
+            const ticket = self.player_ticket;
             self.prefs.follow = false;
             self.applyPreferences();
+            return self.player_ready and self.player_ticket == ticket;
         }
+        return true;
     }
 
     fn rebuildPlayer(self: *App) void {
@@ -714,14 +801,58 @@ const App = struct {
         self.followed = null;
     }
 
-    fn performSeek(self: *App, at: u64) void {
-        const p = self.currentPlayer();
-        if (p.state != .ready or p.duration_ms == 0) return;
+    fn playerInput(self: *App, input: PlayerInput) void {
+        // Keep the input itself while the preceding snapshot is retired. Its
+        // paused/muted flags, duration and error state are not yet known.
+        if (self.calling_host) {
+            const event: Deferred = .{ .player_ticket = self.player_ticket, .payload = .{ .input = input } };
+            if (input.commitsSeek()) self.emergency_seek = null;
+            self.deferred_actions.append(a, event) catch self.deferFailed(event);
+            return;
+        }
+        const s = self.snap orelse return;
+        if (self.player_ready and s.player.ticket == self.player_ticket) {
+            if (self.resolveInput(s.player, input)) |command| self.send(command);
+        }
+    }
+
+    fn resolveInput(self: *App, p: model.Player, input: PlayerInput) ?model.Action {
+        switch (input) {
+            .pause => return if (p.state == .ready or p.state == .loading) .{ .pause = !p.paused } else null,
+            .mute => return if (p.state == .ready) .{ .mute = !p.muted } else null,
+            .volume => |v| return if (p.state == .ready) .{ .volume = v } else null,
+            .retry => {
+                if (p.state == .failed) self.openPlayer(self.video_id, self.last_ready_position);
+                return null;
+            },
+            .cancel_scrub => {
+                self.pending_scrub = null;
+                return null;
+            },
+            else => {},
+        }
+        if (p.state != .ready or p.duration_ms == 0) return null;
+        const at = switch (input) {
+            .seek_to => |ms| @min(ms, p.duration_ms),
+            .seek_by => |delta| model.seekRelative(p.position_ms, p.duration_ms, delta),
+            .seek_end => p.duration_ms,
+            .seek_slider => |s| blk: {
+                const ms: u64 = @intCast(@as(u128, s.fraction) * p.duration_ms / 10000);
+                if (s.phase == .preview) {
+                    self.pending_scrub = ms;
+                    self.transport(true, p);
+                    return null;
+                }
+                if (s.phase == .end and self.pending_scrub == null) return null;
+                break :blk ms;
+            },
+            else => unreachable,
+        };
         self.pending_scrub = null;
         self.followed = null;
         self.pre_seek_revision = p.frame_revision;
         _ = win.InvalidateRect(child(self.player, .stage), null, 0);
-        self.send(.{ .seek_ms = @min(at, p.duration_ms) });
+        return .{ .seek_ms = at };
     }
 
     fn seekComment(self: *App) void {
@@ -731,7 +862,7 @@ const App = struct {
         if (self.manage_ng) {
             const blocked = self.currentPlayer().blocked;
             if (i < blocked.len) self.send(.{ .block = .{ .author = blocked[i], .blocked = false } });
-        } else if (self.track) |t| if (i < t.rows.len) self.performSeek(t.rows[i].time);
+        } else if (self.track) |t| if (i < t.rows.len) self.playerInput(.{ .seek_to = t.rows[i].time });
     }
 
     fn fullscreen(self: *App) void {
@@ -808,13 +939,12 @@ const App = struct {
         defer self.ticking = false;
         // transport only compares scalar fields once the old snapshot expires.
         const previous = self.currentPlayer();
-        const page_state = self.currentPage().state;
         // A host may recycle all of the old slices at entry and synchronously
         // trigger Win32 messages (e.g. a repaint) while obtaining the next one.
         self.snap = null;
         self.calling_host = true;
         const snapshot = self.host.poll(self.host.context);
-        self.snap = if (self.main_ready) snapshot else null;
+        self.acceptSnapshot(snapshot);
         // Closing the browser inside poll still has to cancel the player.
         self.finishHostCall();
         if (!self.main_ready) return;
@@ -829,16 +959,19 @@ const App = struct {
             caption(child(self.main, .account), snapshot.login_status);
         }
         const page = snapshot.page;
-        if (page.ticket == self.page_ticket and (self.page_revision != page.revision or page_state != page.state)) {
-            if (self.page_revision != null) self.rememberSelection();
-            self.page_revision = page.revision;
+        const rebuild_page = if (self.rendered_page) |old| old.revision != page.revision or old.state != page.state else true;
+        if (page.ticket == self.page_ticket and rebuild_page) {
+            self.rememberSelection();
+            self.rendered_page = null;
             self.populatePage();
+            if (self.main_ready and page.ticket == self.page_ticket)
+                self.rendered_page = .{ .revision = page.revision, .state = page.state };
         }
-        if (!self.player_ready) return;
-        const p = self.currentPlayer();
+        const p = snapshot.player;
+        if (!self.player_ready or p.ticket != self.player_ticket) return;
         if (p.state == .ready)
             self.last_ready_position = .{ .position_ms = p.position_ms, .paused = p.paused };
-        const changed = snapshot.player.ticket == self.player_ticket and (self.player_revision != p.revision or p.state != previous.state);
+        const changed = self.player_revision != p.revision or p.state != previous.state;
         if (changed) {
             self.player_revision = p.revision;
             self.rebuildPlayer();
@@ -849,15 +982,11 @@ const App = struct {
     }
 
     fn setSort(self: *App, sort: model.Sort, ascending: bool) void {
-        var route = self.history.current().route;
-        if (!route.isSearch()) return;
-        route.sort = sort;
-        route.ascending = ascending and sort != .popular and sort != .personalized;
-        route.page = 1;
+        if (!self.history.current().route.isSearch()) return;
+        self.sort_page_ticket = self.page_ticket;
         self.prefs.sort = sort;
-        self.prefs.ascending = route.ascending;
+        self.prefs.ascending = ascending and sort != .popular and sort != .personalized;
         self.send(.{ .preferences = self.prefs });
-        self.go(route);
     }
 
     fn mainCommand(self: *App, id: Id, code: u16) void {
@@ -941,12 +1070,11 @@ const App = struct {
             return;
         }
         if (code != 0) return;
-        const p = self.currentPlayer();
         switch (id) {
             .fullscreen => self.fullscreen(),
-            .pause => if (p.state == .ready or p.state == .loading) self.send(.{ .pause = !p.paused }),
-            .mute => if (p.state == .ready) self.send(.{ .mute = !p.muted }),
-            .retry => if (p.state == .failed) self.openPlayer(self.video_id, self.last_ready_position),
+            .pause => self.playerInput(.pause),
+            .mute => self.playerInput(.mute),
+            .retry => self.playerInput(.retry),
             .danmaku, .list, .overview, .follow => {
                 switch (id) {
                     .danmaku => self.prefs.danmaku = !self.prefs.danmaku,
@@ -966,8 +1094,8 @@ const App = struct {
     }
 
     fn contextMenu(self: *App, lp: isize) void {
+        if (!self.setManual()) return;
         const list = child(self.player, .comments);
-        self.setManual();
         var pt: win.Point = .{};
         if (lp == -1) {
             var rect: win.Rect = .{};
@@ -1082,7 +1210,10 @@ fn preTranslate(app: *App, m: *win.Msg, is_player: bool) bool {
     if (is_player) {
         const in_list = m.hwnd == child(h, .comments);
         if (in_list and (m.message == 0x201 or m.message == 0x204 or m.message == 0x20a or
-            (down and (key >= 0x21 and key <= 0x28)))) app.setManual();
+            (down and (key >= 0x21 and key <= 0x28))))
+        {
+            if (!app.setManual()) return true;
+        }
         if (!down) return false;
         switch (key) {
             0x7a => {
@@ -1100,17 +1231,16 @@ fn preTranslate(app: *App, m: *win.Msg, is_player: bool) bool {
             else => {},
         }
         if (focus == child(h, .seek)) {
-            const p = app.currentPlayer();
-            const at: u64 = switch (key) {
-                0x25 => model.seekRelative(p.position_ms, p.duration_ms, -5000),
-                0x27 => model.seekRelative(p.position_ms, p.duration_ms, 5000),
-                0x21 => model.seekRelative(p.position_ms, p.duration_ms, 30000),
-                0x22 => model.seekRelative(p.position_ms, p.duration_ms, -30000),
-                0x24 => 0,
-                0x23 => p.duration_ms,
+            const input: App.PlayerInput = switch (key) {
+                0x25 => .{ .seek_by = -5000 },
+                0x27 => .{ .seek_by = 5000 },
+                0x21 => .{ .seek_by = 30000 },
+                0x22 => .{ .seek_by = -30000 },
+                0x24 => .{ .seek_to = 0 },
+                0x23 => .seek_end,
                 else => return false,
             };
-            app.performSeek(at);
+            app.playerInput(input);
             return true;
         }
         if (in_list or focus == child(h, .summary_text) or focus == child(h, .volume)) return false;
@@ -1184,6 +1314,29 @@ fn controlId(raw: usize) ?Id {
 var running = std.atomic.Value(bool).init(false);
 threadlocal var active: ?*App = null;
 
+test "comment list input stops when its preference callback closes the player" {
+    if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
+    const Host = struct {
+        fn dispatch(ctx: *anyopaque, action: model.Action) void {
+            const app: *App = @ptrCast(@alignCast(ctx));
+            if (action == .preferences) app.closePlayer();
+        }
+        fn poll(_: *anyopaque) model.Snapshot {
+            unreachable;
+        }
+    };
+    const parent = top(w("STATIC"), w(""), 320, 200) orelse return error.CreateWindow;
+    defer _ = win.DestroyWindow(parent);
+    try create(parent, .comments, w("LISTBOX"), w(""), tab, 0);
+    var app: App = .{ .prefs = .{ .follow = true }, .host = undefined, .player = parent, .player_ready = true };
+    app.host = .{ .context = &app, .dispatch = Host.dispatch, .poll = Host.poll };
+    defer app.action_strings.deinit();
+    defer app.deferred_actions.deinit(a);
+    var wheel: win.Msg = .{ .hwnd = child(parent, .comments), .message = 0x20a, .wp = 0, .lp = 0, .time = 0, .pt = .{}, .private = 0 };
+    try std.testing.expect(preTranslate(&app, &wheel, true));
+    try std.testing.expect(!app.player_ready);
+}
+
 fn mainProc(h: H, code: u32, wp: usize, lp: isize) callconv(.winapi) isize {
     const app = active orelse return win.DefWindowProcW(h, code, wp, lp);
     switch (code) {
@@ -1243,7 +1396,7 @@ fn playerProc(h: H, code: u32, wp: usize, lp: isize) callconv(.winapi) isize {
             return 0;
         },
         0x0006 => if (@as(u16, @truncate(wp)) == 0) {
-            app.pending_scrub = null;
+            app.playerInput(.cancel_scrub);
         },
         0x0111 => if (app.player_ready) {
             if (controlId(wp)) |id| app.playerCommand(id, @truncate(wp >> 16));
@@ -1254,15 +1407,16 @@ fn playerProc(h: H, code: u32, wp: usize, lp: isize) callconv(.winapi) isize {
             const event: u16 = @truncate(wp);
             const raw = msg(slider, tb_pos, 0, 0);
             if (slider == child(h, .volume)) {
-                if (event != 8) app.send(.{ .volume = @intCast(std.math.clamp(raw, 0, 100)) });
+                if (event != 8) app.playerInput(.{ .volume = @intCast(std.math.clamp(raw, 0, 100)) });
             } else if (slider == child(h, .seek)) {
-                const p = app.currentPlayer();
-                const v: u128 = @intCast(std.math.clamp(raw, 0, 10000));
-                const next: u64 = @intCast(v * p.duration_ms / 10000);
-                if (event == 5) {
-                    app.pending_scrub = next;
-                    app.transport(true, p);
-                } else if (event != 8 or app.pending_scrub != null) app.performSeek(next);
+                app.playerInput(.{ .seek_slider = .{
+                    .fraction = @intCast(std.math.clamp(raw, 0, 10000)),
+                    .phase = switch (event) {
+                        5 => .preview,
+                        8 => .end,
+                        else => .commit,
+                    },
+                } });
             }
             return 0;
         },
@@ -1297,11 +1451,7 @@ fn stageProc(h: H, code: u32, wp: usize, lp: isize) callconv(.winapi) isize {
                 _ = win.EndPaint(h, &info);
                 return 0;
             }
-            var p = app.currentPlayer();
-            if (app.pre_seek_revision == p.frame_revision) {
-                p.frame = null;
-                p.state = .loading;
-            }
+            const p = app.stagePlayer();
             const painted = app.surface.paint(h, p, app.track, app.prefs.danmaku);
             if (painted and app.presented_revision != p.frame_revision and win.IsWindowVisible(h) != 0 and win.IsIconic(app.player) == 0) {
                 app.presented_revision = p.frame_revision;
@@ -1362,7 +1512,7 @@ pub fn run(host: model.Host) !void {
     app.main_fonts.apply(app.main, false);
     app.load();
     if (!app.main_ready) return;
-    app.timer(120);
+    if (app.poll_interval == 0) app.timer(120);
     if (app.poll_interval == 0) return error.CreateTimer;
     _ = win.ShowWindow(app.main, 5);
     _ = win.UpdateWindow(app.main);
@@ -1385,4 +1535,127 @@ pub fn run(host: model.Host) !void {
         _ = win.TranslateMessage(&m);
         _ = win.DispatchMessageW(&m);
     }
+}
+
+test "a failed seek hides the old picture while preserving the host's failure" {
+    const frame: model.Frame = .{ .width = 1, .height = 1, .stride = 4, .pixels = &.{ 1, 2, 3, 255 } };
+    var app: App = .{ .prefs = .{}, .host = undefined, .player_ticket = 4, .pre_seek_revision = 9 };
+    app.snap = .{ .player = .{ .ticket = 4, .frame_revision = 9, .frame = frame, .state = .ready } };
+    try std.testing.expect(app.stagePlayer().frame == null);
+    try std.testing.expectEqual(model.Load.loading, app.stagePlayer().state);
+    app.snap.?.player.state = .failed;
+    try std.testing.expect(app.stagePlayer().frame == null);
+    try std.testing.expectEqual(model.Load.failed, app.stagePlayer().state);
+    app.snap.?.player.status = "合成ストリームのシークに失敗しました";
+    try std.testing.expectEqualStrings(app.snap.?.player.status, app.stagePlayer().status);
+    try std.testing.expectEqual(model.Load.failed, app.currentPlayer().state);
+}
+
+test "only a fresh frame for the seeking player retires its old revision" {
+    const frame: model.Frame = .{ .width = 1, .height = 1, .stride = 4, .pixels = &.{ 1, 2, 3, 255 } };
+    var app: App = .{ .prefs = .{}, .host = undefined, .main_ready = true, .player_ready = true, .player_ticket = 4, .pre_seek_revision = 9 };
+    var p: model.Player = .{ .ticket = 3, .frame_revision = 10, .frame = frame };
+    app.acceptSnapshot(.{ .player = p });
+    try std.testing.expectEqual(@as(?u64, 9), app.pre_seek_revision);
+    p.ticket = 4;
+    p.frame = null;
+    app.acceptSnapshot(.{ .player = p });
+    try std.testing.expectEqual(@as(?u64, 9), app.pre_seek_revision);
+    p.frame = frame;
+    app.acceptSnapshot(.{ .player = p });
+    try std.testing.expectEqual(@as(?u64, null), app.pre_seek_revision);
+    p.frame_revision = 9;
+    app.acceptSnapshot(.{ .player = p });
+    try std.testing.expect(app.stagePlayer().frame != null);
+}
+
+const TimerTransition = enum { close_during_open, open_during_close, open_at_startup, replace_during_poll };
+
+fn checkTimerTransition(mode: TimerTransition) !void {
+    if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
+    const Harness = struct {
+        mode: TimerTransition,
+        reopened: bool = false,
+        complete: bool = false,
+        polls: usize = 0,
+        interval: ?u32 = null,
+        has_player: bool = false,
+
+        fn dispatch(raw: *anyopaque, action: model.Action) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const app = active.?;
+            if (!app.main_ready) return;
+            switch (action) {
+                .browse => |b| switch (b.route.kind) {
+                    .home => if (self.mode == .open_at_startup) {
+                        app.openPlayer("sm9", null);
+                    } else {
+                        _ = win.SetWindowTextW(child(app.main, .query), w("sm9"));
+                        _ = win.PostMessageW(app.main, 0x111, @backingInt(Id.search), 0);
+                    },
+                    .video => _ = win.PostMessageW(app.main, 0x111, @backingInt(Id.play), 0),
+                    else => {},
+                },
+                .open_player => switch (self.mode) {
+                    .close_during_open => {
+                        _ = win.SendMessageW(app.player, 0x10, 0, 0);
+                        self.complete = true;
+                    },
+                    .open_during_close => if (self.reopened) {
+                        self.complete = true;
+                    } else {
+                        _ = win.PostMessageW(app.player, 0x10, 0, 0);
+                    },
+                    .open_at_startup => self.complete = true,
+                    .replace_during_poll => self.complete = self.reopened,
+                },
+                .close_player => if (self.mode == .open_during_close and !self.reopened) {
+                    self.reopened = true;
+                    app.openPlayer("sm10", null);
+                },
+                else => {},
+            }
+        }
+
+        fn poll(raw: *anyopaque) model.Snapshot {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const app = active.?;
+            self.polls += 1;
+            if (self.mode == .replace_during_poll and app.player_ready and !self.reopened) {
+                const old_ticket = app.player_ticket;
+                self.reopened = true;
+                _ = win.SendMessageW(app.main, 0x111, @backingInt(Id.play), 0);
+                return .{ .player = .{ .ticket = old_ticket, .state = .ready, .paused = true } };
+            }
+            if (self.complete or self.polls >= 15) {
+                if (self.complete and self.interval == null) {
+                    self.interval = app.poll_interval;
+                    self.has_player = app.player_ready;
+                }
+                _ = win.PostMessageW(app.main, 0x10, 0, 0);
+            }
+            return .{};
+        }
+    };
+    var h: Harness = .{ .mode = mode };
+    try run(.{ .context = &h, .poll = Harness.poll, .dispatch = Harness.dispatch });
+    try std.testing.expectEqual(mode != .close_during_open, h.has_player);
+    const expected: u32 = if (mode == .close_during_open) 120 else 16;
+    try std.testing.expectEqual(expected, h.interval orelse return error.TransitionNotObserved);
+}
+
+test "an open callback may close the player without leaving the browser's timer fast" {
+    try checkTimerTransition(.close_during_open);
+}
+
+test "a close callback may open a player without slowing its timer" {
+    try checkTimerTransition(.open_during_close);
+}
+
+test "an initial browse callback may open a player before the message loop starts" {
+    try checkTimerTransition(.open_at_startup);
+}
+
+test "a superseded poll result cannot change the new player's timer" {
+    try checkTimerTransition(.replace_during_poll);
 }

@@ -1,0 +1,43 @@
+name: Linux UI tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux-x64:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+
+      - name: Install the pinned Zig compiler
+        run: |
+          set -euo pipefail
+          version=$(cat .zigversion)
+          directory="zig-x86_64-linux-$version"
+          archive="$RUNNER_TEMP/$directory.tar.xz"
+          curl --fail --silent --show-error --location --retry 3 "https://ziglang.org/download/$version/$directory.tar.xz" --output "$archive"
+          printf '%s  %s\n' 3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a "$archive" | sha256sum --check
+          tar -xf "$archive" -C "$RUNNER_TEMP"
+          test "$("$RUNNER_TEMP/$directory/zig" version)" = "$version"
+          printf '%s\n' "$RUNNER_TEMP/$directory" >> "$GITHUB_PATH"
+
+      - name: Run the application, UI model and decoded output tests
+        run: |
+          set -euo pipefail
+          zig fmt --check build.zig build.zig.zon src
+          zig build -j2 test --summary all
+          zig test -O ReleaseSafe src/ui/root.zig
+          zig test -O ReleaseSafe src/ui/windows.zig
+          zig test -O ReleaseSafe --dep playback_contract -Mroot=src/ui/pixels_test.zig -Mplayback_contract=src/integration/media.zig
+          zig test -O ReleaseSafe --dep playback_contract -Mroot=src/ui/output_test.zig -Mplayback_contract=src/integration/media.zig
+          zig test -O ReleaseSafe src/ui/wasapi.zig
