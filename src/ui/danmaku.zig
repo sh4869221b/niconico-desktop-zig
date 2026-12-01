@@ -77,6 +77,15 @@ pub const Row = struct {
     fn earlier(_: void, a: Row, b: Row) bool {
         return a.time < b.time or (a.time == b.time and a.ordinal < b.ordinal);
     }
+
+    fn sameContent(a: Row, b: Row) bool {
+        return a.time == b.time and std.mem.eql(u16, a.text, b.text) and std.mem.eql(u8, a.author.id, b.author.id) and
+            std.mem.eql(u8, a.author.video, b.author.video);
+    }
+
+    fn sameCue(a: Row, b: Row) bool {
+        return a.sameContent(b) and std.meta.eql(a.style, b.style);
+    }
 };
 
 pub const Track = struct {
@@ -118,6 +127,47 @@ pub const Track = struct {
 
     pub fn deinit(t: *Track) void {
         t.arena.deinit();
+    }
+
+    pub fn sameRows(t: Track, other: Track) bool {
+        if (t.rows.len != other.rows.len) return false;
+        for (t.rows, other.rows) |a, b| if (!a.sameCue(b)) return false;
+        return true;
+    }
+
+    fn uniqueContent(t: Track, cue: Row) ?usize {
+        var found: ?usize = null;
+        for (t.rows, 0..) |row, i| {
+            if (row.time > cue.time) break;
+            if (cue.sameContent(row)) {
+                if (found != null) return null;
+                found = i;
+            }
+        }
+        return found;
+    }
+
+    /// Map the same occurrence of a cue between two owned, time-sorted tracks.
+    pub fn correspondingRow(t: Track, previous: Track, index: usize) ?usize {
+        if (index >= previous.rows.len) return null;
+        const cue = previous.rows[index];
+        var occurrence: usize = 0;
+        var i = index;
+        while (i != 0) {
+            i -= 1;
+            const other = previous.rows[i];
+            if (other.time != cue.time) break;
+            if (cue.sameCue(other)) occurrence += 1;
+        }
+        for (t.rows, 0..) |row, j| {
+            if (row.time > cue.time) break;
+            if (cue.sameCue(row)) {
+                if (occurrence == 0) return j;
+                occurrence -= 1;
+            }
+        }
+        // Styling can change without replacing a uniquely identifiable comment.
+        return if (previous.uniqueContent(cue) != null) t.uniqueContent(cue) else null;
     }
 
     pub fn followedRow(t: Track, ms: u64) ?usize {
@@ -290,6 +340,29 @@ test "comment rows are normalized, scoped, stable at equal timestamps and kept i
     try std.testing.expectEqualSlices(u16, std.unicode.utf8ToUtf16LeStringLiteral("keep\nline"), track.rows[0].text);
     try std.testing.expectEqual(@as(?usize, 1), track.followedRow(1100));
     try std.testing.expectEqual(@as(?usize, null), track.followedRow(99));
+}
+
+test "revised tracks preserve duplicate occurrence, author scope and uniquely restyled cues" {
+    const a = std.testing.allocator;
+    const cue: model.Comment = .{ .position_ms = 1000, .text = "same text", .author = .{ .id = "local", .video = "sm9" } };
+    const anonymous: model.Comment = .{ .position_ms = 1000, .text = "same text" };
+    const unique: model.Comment = .{ .position_ms = 1000, .text = "edited color", .commands = &.{"red"} };
+    var restyled = unique;
+    restyled.commands = &.{"green"};
+    var other_video = cue;
+    other_video.author.video = "sm10";
+
+    var previous = try Track.init(a, &.{ cue, anonymous, cue, unique }, &.{});
+    defer previous.deinit();
+    var next = try Track.init(a, &.{ other_video, cue, restyled, anonymous, cue }, &.{});
+    defer next.deinit();
+    for ([_]usize{ 1, 3, 4, 2 }, 0..) |expected, before| {
+        try std.testing.expectEqual(@as(?usize, expected), next.correspondingRow(previous, before));
+    }
+
+    var reduced = try Track.init(a, &.{cue}, &.{});
+    defer reduced.deinit();
+    try std.testing.expectEqual(@as(?usize, null), reduced.correspondingRow(previous, 2));
 }
 
 test "long scrolling cue cannot overtake, and seeks exactly recompute active positions" {
