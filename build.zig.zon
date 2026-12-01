@@ -1,0 +1,7 @@
+.{
+    .name = .niconico_desktop_zig,
+    .version = "0.1.0-dev",
+    .fingerprint = 0xa84909d77fce2c81,
+    .minimum_zig_version = "0.17.1",
+    .paths = .{ "build.zig", "build.zig.zon", ".zigversion", "src" },
+}

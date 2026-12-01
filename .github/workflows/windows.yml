@@ -1,0 +1,68 @@
+name: Windows
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-x64:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned Zig compiler
+        run: |
+          $version = (Get-Content -Raw .zigversion).Trim()
+          $directory = "zig-x86_64-windows-$version"
+          $archive = Join-Path $env:RUNNER_TEMP "$directory.zip"
+          Invoke-WebRequest "https://ziglang.org/download/$version/$directory.zip" -OutFile $archive
+          $actual = (Get-FileHash $archive -Algorithm SHA256).Hash
+          if ($actual -ine 'b03f477a1943673e02aca0f570e8030dffd536ce1f45cbc4d3326ec31159562e') {
+            throw 'The Zig archive does not match the pinned SHA-256.'
+          }
+          tar.exe -xf $archive -C $env:RUNNER_TEMP
+          if ($LASTEXITCODE -ne 0) { throw 'Could not extract Zig.' }
+          $zigDir = Join-Path $env:RUNNER_TEMP $directory
+          if ((& "$zigDir/zig.exe" version) -cne $version) { throw 'Unexpected Zig version.' }
+          $zigDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Check formatting
+        run: zig fmt --check build.zig build.zig.zon src
+
+      - name: Run unit tests and the executable smoke test
+        run: zig build test --summary all
+
+      - name: Build the Windows x64 executable
+        run: zig build -Dtarget=x86_64-windows -Doptimize=ReleaseSafe
+
+      - name: Check the release executable and package it
+        run: |
+          $exe = 'zig-out/bin/NiconicoDesktopZig.exe'
+          $result = & $exe --self-test
+          if ($LASTEXITCODE -ne 0 -or $result -cne 'Media interface self-test passed.') {
+            throw 'The release executable failed its media interface check.'
+          }
+          $zip = 'NiconicoDesktopZig-win-x64.zip'
+          Compress-Archive -LiteralPath $exe -DestinationPath $zip
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $zip" | Set-Content SHA256SUMS.txt -Encoding ascii
+
+      - name: Upload the tested build
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: NiconicoDesktopZig-win-x64
+          path: |
+            NiconicoDesktopZig-win-x64.zip
+            SHA256SUMS.txt
+          if-no-files-found: error
