@@ -6,6 +6,7 @@ const model = @import("model.zig");
 const dm = @import("danmaku.zig");
 const alloc = std.heap.page_allocator;
 const copy = 0x00cc0020;
+extern "gdi32" fn RectVisible(win.H, *const win.Rect) callconv(.winapi) i32;
 
 pub fn frame(dc: win.H, dest: model.Rect, image: model.Frame) bool {
     if (!image.valid() or dest.w <= 0 or dest.h <= 0) return false;
@@ -56,9 +57,14 @@ pub const Stage = struct {
             _ = win.DeleteDC(dc);
             return output;
         };
+        const old = win.SelectObject(dc, bitmap) orelse {
+            _ = win.DeleteObject(bitmap);
+            _ = win.DeleteDC(dc);
+            return output;
+        };
         s.dc = dc;
         s.bitmap = bitmap;
-        s.old_bitmap = win.SelectObject(dc, bitmap);
+        s.old_bitmap = old;
         s.size = size;
         return dc;
     }
@@ -124,7 +130,10 @@ pub const Stage = struct {
         if (player.frame) |image| {
             if (image.valid()) {
                 const picture = view.fit(image.width, image.height);
-                presented = frame(dc, picture, image);
+                // The scratch bitmap is not clipped to the window's update
+                // region. A repaint confined to a letterbox shows no picture.
+                const bounds: win.Rect = .{ .left = picture.x, .top = picture.y, .right = picture.x + picture.w, .bottom = picture.y + picture.h };
+                presented = frame(dc, picture, image) and RectVisible(out, &bounds) != 0;
                 if (visible) if (track) |t| s.drawComments(dc, view.overlay(picture), t, player.position_ms);
             }
         } else {

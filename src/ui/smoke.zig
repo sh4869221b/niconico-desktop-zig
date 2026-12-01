@@ -6,6 +6,7 @@ const windows = @import("windows.zig");
 const model = @import("model.zig");
 const pixels = @import("pixels.zig");
 const media = @import("playback_contract");
+const render = @import("render.zig");
 
 const test_win = @import("test_windows.zig");
 const GetTickCount64 = test_win.GetTickCount64;
@@ -16,7 +17,25 @@ const key = test_win.key;
 const painted = test_win.painted;
 const Counts = test_win.Counts;
 
-const Phase = enum { home, tag, results, unavailable, masked, detail, player, hidden, paused, muted, seek, comment, reopened_detail, reused, closed, done };
+fn checkPartialPaint(h: win.H, image: model.Frame) !void {
+    var client: win.Rect = .{};
+    if (win.GetClientRect(h, &client) == 0) return error.MissingStage;
+    var narrow = image;
+    narrow.width = 1;
+    const region = (model.Rect{ .w = client.right, .h = client.bottom }).fit(narrow.width, narrow.height);
+    if (region.x == 0 or region.w == 0) return error.ExpectedLetterbox;
+    var scratch: render.Stage = .{};
+    defer scratch.deinit();
+    _ = win.UpdateWindow(h);
+    defer _ = win.InvalidateRect(h, null, 0);
+    _ = win.InvalidateRect(h, &.{ .right = 1, .bottom = 1 }, 0);
+    if (scratch.paint(h, .{ .frame = narrow }, null, false)) return error.LetterboxReportedAsPicture;
+    const x = region.x + @divTrunc(region.w, 2);
+    _ = win.InvalidateRect(h, &.{ .left = x, .right = x + 1, .bottom = 1 }, 0);
+    if (!scratch.paint(h, .{ .frame = narrow }, null, false)) return error.VisiblePictureNotReported;
+}
+
+const Phase = enum { home, tag, results, unavailable, masked, detail, player, hidden, minimized, paused, muted, seek, comment, fail_stream, retry, retried, reopened_detail, reused, closed, closing_browser, done };
 const comments = [_]model.Comment{
     .{ .position_ms = 0, .text = "赤 TEST", .commands = &.{ "ue", "red", "big" } },
     .{ .position_ms = 8000, .text = "次の時刻", .author = .{ .id = "test-user" } },
@@ -27,6 +46,7 @@ const Harness = struct {
     deadline: u64,
     snap: model.Snapshot = .{},
     frame: model.Frame,
+    frame_bytes: []u8,
     cards: [3]model.Card = .{
         .{ .title = "検索で見つかった動画", .subtitle = "2026-01-01", .target = .{ .kind = .video, .key = "sm9" } },
         .{ .title = "利用できない動画" },
@@ -37,6 +57,13 @@ const Harness = struct {
     closes: u32 = 0,
     keyword_seen: bool = false,
     tag_seen: bool = false,
+    polling: bool = false,
+    presenting: bool = false,
+    mutes: u32 = 0,
+    minimized_at: u64 = 0,
+    minimized_intervals: u8 = 0,
+    fastest_minimized_ms: u64 = std.math.maxInt(u64),
+    failed_ticket: u64 = 0,
     counts: Counts = .{},
     failed: bool = false,
 
@@ -47,6 +74,12 @@ const Harness = struct {
 
     fn poll(raw: *anyopaque) model.Snapshot {
         const self: *Harness = @ptrCast(@alignCast(raw));
+        if (self.polling) {
+            self.failed = true;
+            return self.snap;
+        }
+        self.polling = true;
+        defer self.polling = false;
         const browser = window(win.w("NiconicoDesktopZig.Browser")) orelse return self.snap;
         if (self.failed) {
             _ = win.PostMessageW(browser, 0x10, 0, 0);
@@ -61,8 +94,12 @@ const Harness = struct {
         const play = window(win.w("NiconicoDesktopZig.Player"));
         switch (self.phase) {
             .home => {
+                _ = win.SendMessageW(browser, 0x113, 1, 0); // Nested WM_TIMER while the host owns the snapshot.
+                _ = win.SetWindowTextW(child(browser, .query), win.w("superseded"));
+                _ = win.SendMessageW(browser, 0x111, @backingInt(windows.Id.tag), 0);
                 _ = win.SetWindowTextW(child(browser, .query), win.w("SM9"));
-                click(browser, .tag);
+                _ = win.SendMessageW(browser, 0x111, @backingInt(windows.Id.tag), 0);
+                _ = win.SetWindowTextW(child(browser, .query), win.w(""));
                 self.step(.tag);
             },
             .tag => if (self.tag_seen) {
@@ -99,6 +136,18 @@ const Harness = struct {
                 const counts = painted(child(play, .stage)) catch return self.snap;
                 if (counts.video > 100 and counts.red > 5) {
                     self.counts = counts;
+                    // Host.poll can immediately recycle the last published image.
+                    const saved = self.frame_bytes[0..36].*;
+                    @memset(self.frame_bytes, 0);
+                    const stage = child(play, .stage);
+                    _ = win.InvalidateRect(stage, null, 0);
+                    const nested = painted(stage) catch Counts{};
+                    @memcpy(self.frame_bytes, &saved);
+                    if (nested.video == 0) self.failed = true;
+                    checkPartialPaint(stage, self.frame) catch |err| {
+                        std.debug.print("Partial paint failed: {s}\n", .{@errorName(err)});
+                        self.failed = true;
+                    };
                     click(play, .danmaku);
                     self.step(.hidden);
                 }
@@ -106,6 +155,19 @@ const Harness = struct {
             .hidden => {
                 const counts = painted(child(play, .stage)) catch return self.snap;
                 if (counts.video > 100 and counts.red == 0) {
+                    _ = win.ShowWindow(play, 6);
+                    self.minimized_at = GetTickCount64();
+                    self.step(.minimized);
+                }
+            },
+            .minimized => {
+                const now = GetTickCount64();
+                self.fastest_minimized_ms = @min(self.fastest_minimized_ms, now - self.minimized_at);
+                self.minimized_at = now;
+                self.minimized_intervals += 1;
+                if (self.minimized_intervals == 8) {
+                    if (win.IsIconic(play) == 0 or self.fastest_minimized_ms >= 100) self.failed = true;
+                    _ = win.ShowWindow(play, 9);
                     key(child(play, .stage), 0x20);
                     self.step(.paused);
                 }
@@ -124,6 +186,18 @@ const Harness = struct {
                 self.step(.comment);
             },
             .comment => if (self.snap.player.paused and self.snap.player.position_ms == 8000) {
+                self.step(.fail_stream);
+            },
+            .fail_stream => {
+                self.failed_ticket = self.snap.player.ticket;
+                self.snap.player = .{ .ticket = self.failed_ticket, .state = .failed };
+                self.step(.retry);
+            },
+            .retry => if (win.IsWindowVisible(child(play, .retry)) != 0) {
+                click(play, .retry);
+                self.step(.retried);
+            },
+            .retried => if (self.opens == 2 and self.snap.player.ticket != self.failed_ticket and self.snap.player.paused and self.snap.player.position_ms == 8000) {
                 _ = win.SetWindowTextW(child(browser, .query), win.w("SM10"));
                 click(browser, .search);
                 self.step(.reopened_detail);
@@ -132,26 +206,48 @@ const Harness = struct {
                 click(browser, .play);
                 self.step(.reused);
             },
-            .reused => if (self.opens == 2 and play != null and play == self.original_player) {
-                _ = win.PostMessageW(play, 0x10, 0, 0);
-                self.step(.closed);
-            },
+            .reused => {}, // The presentation callback closes the reused player.
             .closed => if (play == null and self.closes == 1 and win.IsWindowVisible(browser) != 0) {
-                _ = win.PostMessageW(browser, 0x10, 0, 0);
+                click(browser, .play);
+                self.step(.closing_browser);
+            },
+            .closing_browser => if (play != null and self.opens == 5) {
                 self.step(.done);
+                _ = win.SendMessageW(browser, 0x10, 0, 0);
+                if (self.closes != 1) self.failed = true;
             },
             .done => {},
         }
         return self.snap;
     }
 
+    fn presented(raw: *anyopaque, ticket: u64, _: u64) void {
+        const self: *Harness = @ptrCast(@alignCast(raw));
+        if (self.polling or self.presenting) self.failed = true;
+        if (self.phase != .reused or self.opens != 3 or ticket != self.snap.player.ticket) return;
+        self.presenting = true;
+        defer self.presenting = false;
+        const play = window(win.w("NiconicoDesktopZig.Player"));
+        if (play == null or play != self.original_player) self.failed = true;
+        self.step(.closed);
+        // The close supersedes this queued mute for the old ticket. The host
+        // must not be reentered by either command while presenting a frame.
+        _ = win.SendMessageW(play, 0x111, @backingInt(windows.Id.mute), 0);
+        _ = win.SendMessageW(play, 0x10, 0, 0);
+        if (self.closes != 0) self.failed = true;
+    }
+
     fn dispatch(raw: *anyopaque, command: model.Action) void {
         const self: *Harness = @ptrCast(@alignCast(raw));
+        if (self.polling or self.presenting) self.failed = true;
         switch (command) {
             .browse => |b| {
                 self.snap.page = .{ .ticket = b.ticket, .revision = 1, .state = .ready };
                 switch (b.route.kind) {
-                    .tag => self.tag_seen = std.mem.eql(u8, b.route.key, "SM9"),
+                    .tag => {
+                        self.tag_seen = std.mem.eql(u8, b.route.key, "SM9");
+                        if (!self.tag_seen) self.failed = true;
+                    },
                     .keyword => {
                         self.keyword_seen = std.mem.eql(u8, b.route.key, "初音ミク");
                         self.snap.page.title = "検索結果";
@@ -166,6 +262,13 @@ const Harness = struct {
             },
             .open_player => |p| {
                 self.opens += 1;
+                if (self.phase == .closing_browser and self.opens == 4) {
+                    // The nested open frees the UI's previous video ID before
+                    // the outer host callback finishes reading its argument.
+                    const browser = window(win.w("NiconicoDesktopZig.Browser"));
+                    _ = win.SendMessageW(browser, 0x111, @backingInt(windows.Id.play), 0);
+                    if (self.opens != 4 or !std.mem.eql(u8, p.video_id, "sm10")) self.failed = true;
+                }
                 self.snap.player = .{
                     .ticket = p.ticket,
                     .revision = 1,
@@ -177,14 +280,35 @@ const Harness = struct {
                     .position_ms = 1234,
                     .duration_ms = 12000,
                 };
+                if (p.resume_from) |from| {
+                    if (self.phase != .retried or !std.mem.eql(u8, p.video_id, "sm9")) self.failed = true;
+                    self.snap.player.position_ms = from.position_ms;
+                    self.snap.player.paused = from.paused;
+                }
             },
             .close_player => {
                 self.closes += 1;
                 self.snap.player = .{};
             },
-            .mute => |set| self.snap.player.muted = set,
+            .mute => |set| {
+                self.mutes += 1;
+                self.snap.player.muted = set;
+            },
             .pause => |set| self.snap.player.paused = set,
-            .seek_ms => |ms| self.snap.player.position_ms = ms,
+            .seek_ms => |ms| {
+                // Force a repaint between accepting the seek and publishing the
+                // new frame. The previous picture must already be gone.
+                const h = window(win.w("NiconicoDesktopZig.Player"));
+                const stage = child(h, .stage);
+                _ = win.InvalidateRect(stage, null, 0);
+                const counts = painted(stage) catch {
+                    self.failed = true;
+                    return;
+                };
+                if (counts.video != 0) self.failed = true;
+                self.snap.player.position_ms = ms;
+                self.snap.player.frame_revision += 1;
+            },
             else => {},
         }
     }
@@ -205,11 +329,17 @@ pub fn main() !void {
     };
     var buffer: pixels.Buffer = .{};
     defer buffer.deinit(std.heap.page_allocator);
-    var harness: Harness = .{ .deadline = GetTickCount64() + 15000, .frame = try buffer.convert(std.heap.page_allocator, frame, .bt601, .limited) };
+    const image = try buffer.convert(std.heap.page_allocator, frame, .bt601, .limited);
+    var harness: Harness = .{ .deadline = GetTickCount64() + 15000, .frame = image, .frame_bytes = buffer.pixels.items };
     harness.cards[2].thumbnail = harness.frame;
-    try windows.run(.{ .context = &harness, .dispatch = Harness.dispatch, .poll = Harness.poll });
-    if (harness.failed or harness.phase != .done) return error.UISmokeFailed;
-    std.debug.print("UI smoke passed. Blue frame pixels {d}, red comment pixels {d}, opens {d}, closes {d}.\n", .{
-        harness.counts.video, harness.counts.red, harness.opens, harness.closes,
+    try windows.run(.{ .context = &harness, .dispatch = Harness.dispatch, .poll = Harness.poll, .on_presented = Harness.presented });
+    if (harness.failed or harness.phase != .done or harness.closes != 2 or harness.mutes != 1) {
+        std.debug.print("UI smoke failed at {s}, opens {d}, closes {d}, fastest minimized poll {d} ms.\n", .{
+            @tagName(harness.phase), harness.opens, harness.closes, harness.fastest_minimized_ms,
+        });
+        return error.UISmokeFailed;
+    }
+    std.debug.print("UI smoke passed. Blue frame pixels {d}, red comment pixels {d}, opens {d}, closes {d}, fastest minimized poll {d} ms.\n", .{
+        harness.counts.video, harness.counts.red, harness.opens, harness.closes, harness.fastest_minimized_ms,
     });
 }
