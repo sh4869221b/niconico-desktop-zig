@@ -14,3 +14,13 @@ test "scrolling the comment scrollbar keeps the manual position as playback adva
     if (builtin.os.tag != .windows) return error.SkipZigTest;
     try @import("scrollbar_follow_test.zig").run();
 }
+
+test "independent playback messages accumulate until the next player poll" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try @import("posted_input_test.zig").run();
+}
+
+test "manual comment selection and scroll survive player metadata updates" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try @import("normal_comment_list_test.zig").run();
+}

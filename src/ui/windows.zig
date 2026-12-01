@@ -25,6 +25,62 @@ const tb_pos = 0x400;
 const tb_set_pos = 0x405;
 const tb_max = 0x408;
 
+const CommentDigest = [std.crypto.hash.Blake3.digest_length]u8;
+
+fn hashText(hash: *std.crypto.hash.Blake3, text: []const u8) void {
+    hash.update(std.mem.asBytes(&text.len));
+    hash.update(text);
+}
+
+// A Host can recycle every slice at the next poll. Only compare owned digests
+// when a metadata revision changes; ordinary playback ticks need no scan.
+fn commentDigest(p: model.Player) CommentDigest {
+    var hash = std.crypto.hash.Blake3.init(.{});
+    hash.update(std.mem.asBytes(&p.comments.len));
+    for (p.comments) |comment| {
+        hash.update(std.mem.asBytes(&comment.position_ms));
+        hashText(&hash, comment.text);
+        hashText(&hash, comment.author.id);
+        hashText(&hash, comment.author.video);
+        hash.update(std.mem.asBytes(&comment.commands.len));
+        for (comment.commands) |command| hashText(&hash, command);
+    }
+    hash.update(std.mem.asBytes(&p.blocked.len));
+    for (p.blocked) |author| {
+        hashText(&hash, author.id);
+        hashText(&hash, author.video);
+    }
+    var digest: CommentDigest = undefined;
+    hash.final(&digest);
+    return digest;
+}
+
+const CommentPosition = struct {
+    selected: ?usize = null,
+    top: ?usize = null,
+
+    fn remap(list: H, old: dm.Track, next: dm.Track) CommentPosition {
+        if (old.rows.len == 0 or next.rows.len == 0) return .{};
+        const selected = std.math.cast(usize, msg(list, lb_selection, 0, 0));
+        const first = std.math.cast(usize, msg(list, lb_top, 0, 0));
+        return .{
+            .selected = if (selected) |i| next.correspondingRow(old, i) else null,
+            .top = if (first) |i| next.correspondingRow(old, i) orelse i else null,
+        };
+    }
+
+    fn restore(position: CommentPosition, list: H) void {
+        if (position.selected == null and position.top == null) return;
+        const count = std.math.cast(usize, msg(list, 0x18b, 0, 0)) orelse return; // LB_GETCOUNT
+        if (count == 0) return;
+        if (position.selected) |i| {
+            if (i < count) _ = msg(list, lb_select, i, 0);
+        }
+        // Selecting a row scrolls it into view. Restore the independent viewport last.
+        if (position.top) |i| _ = msg(list, lb_set_top, @min(i, count - 1), 0);
+    }
+};
+
 pub const Id = enum(u16) {
     back = 100,
     forward,
@@ -206,6 +262,12 @@ const App = struct {
     main_fonts: Fonts = .{},
     player_fonts: Fonts = .{},
     snap: ?model.Snapshot = null,
+    // Use unconfirmed requests only to compose input between published snapshots.
+    requested_playback: struct {
+        position_ms: ?u64 = null,
+        paused: ?bool = null,
+        muted: ?bool = null,
+    } = .{},
     ticking: bool = false,
     deferred_paint: bool = false,
     message_loop: bool = false,
@@ -230,6 +292,7 @@ const App = struct {
     normal_rect: win.Rect = .{},
     normal_style: isize = 0,
     track: ?dm.Track = null,
+    track_input: ?CommentDigest = null,
     surface: render.Stage = .{},
     pending_scrub: ?u64 = null,
     followed: ?usize = null,
@@ -301,12 +364,12 @@ const App = struct {
         self.action_memory_failed = true;
     }
 
-    fn dispatchCurrent(self: *App, event: Deferred, input_state: *model.Player) void {
+    fn dispatchCurrent(self: *App, event: Deferred) void {
         const command = switch (event.payload) {
             .input => |input| blk: {
                 const s = self.snap orelse return;
                 if (!self.player_ready or event.player_ticket != self.player_ticket or s.player.ticket != event.player_ticket) return;
-                const resolved = self.resolveInput(input_state.*, input) orelse return;
+                const resolved = self.resolveInput(s.player, input) orelse return;
                 break :blk self.ownAction(resolved) catch {
                     self.action_memory_failed = true;
                     return;
@@ -321,12 +384,10 @@ const App = struct {
             else => true,
         };
         if (current) {
-            // Consecutive toggles and relative seeks in this drain compose
-            // without treating requested changes as published player state.
             switch (command) {
-                .pause => |v| input_state.paused = v,
-                .mute => |v| input_state.muted = v,
-                .seek_ms => |v| input_state.position_ms = v,
+                .pause => |v| self.requested_playback.paused = v,
+                .mute => |v| self.requested_playback.muted = v,
+                .seek_ms => |v| self.requested_playback.position_ms = v,
                 else => {},
             }
             self.host.dispatch(self.host.context, command);
@@ -338,10 +399,7 @@ const App = struct {
     // all queued commands for the old player before a new open can run.
     fn finishHostCall(self: *App, first: ?Deferred) void {
         var i: usize = 0;
-        var input_state = self.currentPlayer();
-        // The initiating command and input received from its callback use
-        // the same projected state, which expires when this drain returns.
-        if (first) |event| self.dispatchCurrent(event, &input_state);
+        if (first) |event| self.dispatchCurrent(event);
         while (true) {
             if (self.deferred_close) {
                 self.deferred_close = false;
@@ -349,7 +407,7 @@ const App = struct {
             } else if (i < self.deferred_actions.items.len) {
                 const event = self.deferred_actions.items[i];
                 i += 1;
-                self.dispatchCurrent(event, &input_state);
+                self.dispatchCurrent(event);
             } else if (self.sort_page_ticket) |ticket| {
                 self.sort_page_ticket = null;
                 // Preferences may synchronously navigate or close the browser,
@@ -363,7 +421,7 @@ const App = struct {
                 }
             } else if (self.emergency_seek) |event| {
                 self.emergency_seek = null;
-                self.dispatchCurrent(event, &input_state);
+                self.dispatchCurrent(event);
             } else if (self.deferred_presentation) |p| {
                 self.deferred_presentation = null;
                 const current = self.currentPlayer();
@@ -409,6 +467,7 @@ const App = struct {
     }
 
     fn acceptSnapshot(self: *App, snapshot: model.Snapshot) void {
+        self.requested_playback = .{};
         self.snap = if (self.main_ready) snapshot else null;
         const before = self.pre_seek_revision orelse return;
         const p = snapshot.player;
@@ -595,6 +654,7 @@ const App = struct {
         a.free(self.video_id);
         self.video_id = owned;
         self.player_ticket += 1;
+        self.requested_playback = .{};
         self.player_revision = null;
         self.presented_revision = null;
         self.pre_seek_revision = null;
@@ -606,7 +666,7 @@ const App = struct {
         {
             const outermost = self.holdHostCallbacks();
             defer if (outermost) self.finishHostCall(null);
-            self.rebuildPlayer();
+            self.rebuildPlayer(true);
             self.transport(true, .{});
             _ = win.ShowWindow(window, if (win.IsIconic(window) != 0) 9 else 5);
             _ = win.SetForegroundWindow(window);
@@ -619,10 +679,12 @@ const App = struct {
     fn closePlayer(self: *App) void {
         const was_ready = self.player_ready;
         self.player_ready = false;
+        self.requested_playback = .{};
         self.player = null;
         self.surface.deinit();
         if (self.track) |*track| track.deinit();
         self.track = null;
+        self.track_input = null;
         self.full = false;
         self.pending_scrub = null;
         self.pre_seek_revision = null;
@@ -766,12 +828,36 @@ const App = struct {
         return true;
     }
 
-    fn rebuildPlayer(self: *App) void {
+    fn rebuildPlayer(self: *App, new_ticket: bool) void {
         const p = self.currentPlayer();
-        self.surface.invalidate();
-        if (self.track) |*t| t.deinit();
-        self.track = dm.Track.init(a, p.comments, p.blocked) catch null;
-        self.followed = null;
+        const previous_revision = self.player_revision;
+        if (!new_ticket) self.player_revision = p.revision;
+        const digest = commentDigest(p);
+        const changed = new_ticket or self.track_input == null or !std.mem.eql(u8, &self.track_input.?, &digest);
+        if (changed) {
+            const next = dm.Track.init(a, p.comments, p.blocked) catch null;
+            var position: CommentPosition = .{};
+            const rows_changed = new_ticket or self.track == null or next == null or !next.?.sameRows(self.track.?);
+            if (rows_changed) self.surface.invalidate();
+            if (self.track) |*old| {
+                if (rows_changed and !new_ticket and !self.manage_ng and !self.prefs.follow and next != null)
+                    position = CommentPosition.remap(child(self.player, .comments), old.*, next.?);
+                old.deinit();
+            }
+            self.track = next;
+            self.track_input = if (next != null) digest else null;
+            if (rows_changed) {
+                self.followed = null;
+                if (!self.manage_ng) self.populateComments(position);
+            }
+        }
+        if (self.manage_ng and self.rendered_ng_revision != p.revision) {
+            // The complete old list still names exactly these authors in this order.
+            if (!changed and self.rendered_ng_revision != null and self.rendered_ng_revision == previous_revision)
+                self.rendered_ng_revision = p.revision
+            else
+                self.populateComments(.{});
+        }
         const title = if (p.title.len != 0) p.title else self.video_id;
         caption(child(self.player, .player_title), title);
         caption(child(self.player, .summary_text), if (p.summary.len > 0) p.summary else "概要欄はありません。");
@@ -779,11 +865,10 @@ const App = struct {
         caption(child(self.player, .list), if (self.prefs.comments) "コメント一覧を隠す" else "コメント一覧を表示");
         caption(child(self.player, .overview), if (self.prefs.overview) "概要を隠す" else "概要を表示");
         caption(child(self.player, .follow), if (self.prefs.follow) "追従を停止" else "再生位置に追従");
-        self.populateComments();
-        self.layoutPlayer();
+        if (new_ticket) self.layoutPlayer() else show(self.player, .retry, p.state == .failed);
     }
 
-    fn populateComments(self: *App) void {
+    fn populateComments(self: *App, position: CommentPosition) void {
         const h = self.player;
         const list = child(h, .comments);
         self.rendered_ng_revision = null;
@@ -817,8 +902,9 @@ const App = struct {
                 line.appendSliceAssumeCapacity(&.{ ' ', ' ', ' ' });
                 for (row.text) |c| line.appendAssumeCapacity(if (c == '\n' or c == '\r' or c == '\t') ' ' else c);
                 line.appendAssumeCapacity(0);
-                _ = msg(list, lb_add, 0, win.pointer(line.items.ptr));
+                if (msg(list, lb_add, 0, win.pointer(line.items.ptr)) < 0) break;
             }
+            position.restore(list);
         }
         _ = msg(list, 0x0b, 1, 0);
         _ = win.InvalidateRect(list, null, 1);
@@ -838,8 +924,8 @@ const App = struct {
 
     fn resolveInput(self: *App, p: model.Player, input: PlayerInput) ?model.Action {
         switch (input) {
-            .pause => return if (p.state == .ready or p.state == .loading) .{ .pause = !p.paused } else null,
-            .mute => return if (p.state == .ready) .{ .mute = !p.muted } else null,
+            .pause => return if (p.state == .ready or p.state == .loading) .{ .pause = !(self.requested_playback.paused orelse p.paused) } else null,
+            .mute => return if (p.state == .ready) .{ .mute = !(self.requested_playback.muted orelse p.muted) } else null,
             .volume => |v| return if (p.state == .ready) .{ .volume = v } else null,
             .retry => {
                 if (p.state == .failed) self.openPlayer(self.video_id, self.last_ready_position);
@@ -847,7 +933,7 @@ const App = struct {
             },
             .toggle_manage => {
                 self.manage_ng = !self.manage_ng;
-                self.populateComments();
+                self.populateComments(.{});
                 return null;
             },
             .unblock_row => |row| {
@@ -863,7 +949,7 @@ const App = struct {
         if (p.state != .ready or p.duration_ms == 0) return null;
         const at = switch (input) {
             .seek_to => |ms| @min(ms, p.duration_ms),
-            .seek_by => |delta| model.seekRelative(p.position_ms, p.duration_ms, delta),
+            .seek_by => |delta| model.seekRelative(self.requested_playback.position_ms orelse p.position_ms, p.duration_ms, delta),
             .seek_end => p.duration_ms,
             .seek_slider => |s| blk: {
                 const ms: u64 = @intCast(@as(u128, s.fraction) * p.duration_ms / 10000);
@@ -1014,10 +1100,7 @@ const App = struct {
         if (p.state == .ready)
             self.last_ready_position = .{ .position_ms = p.position_ms, .paused = p.paused };
         const changed = self.player_revision != p.revision or p.state != previous.state;
-        if (changed) {
-            self.player_revision = p.revision;
-            self.rebuildPlayer();
-        }
+        if (changed) self.rebuildPlayer(false);
         self.transport(changed, previous);
     }
 
