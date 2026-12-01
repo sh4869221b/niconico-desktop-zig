@@ -212,9 +212,16 @@ pub const Snapshot = struct {
     login_status: []const u8 = "",
 };
 
+pub const Resume = struct { position_ms: u64, paused: bool };
+
 pub const Action = union(enum) {
     browse: struct { ticket: u64, route: Route },
-    open_player: struct { ticket: u64, video_id: []const u8 },
+    open_player: struct {
+        ticket: u64,
+        video_id: []const u8,
+        /// The last confirmed playback state when retrying a failed stream.
+        resume_from: ?Resume = null,
+    },
     close_player,
     pause: bool,
     seek_ms: u64,
@@ -227,17 +234,19 @@ pub const Action = union(enum) {
     preferences: Preferences,
 };
 
-/// Both callbacks run on the UI thread. dispatch must copy borrowed request
-/// strings before returning and queue slow work. A poll result and its nested
-/// slices must remain immutable until the next poll, including across dispatch.
+/// Callbacks on context run serially on the UI thread, including when a callback
+/// causes synchronous Win32 messages. dispatch must copy any strings it keeps
+/// after returning and queue slow work. A poll result and its nested slices
+/// remain immutable until entry into the next poll, including across dispatch.
 /// The controller discards obsolete worker completions and echoes request tickets.
 pub const Host = struct {
     context: *anyopaque,
     dispatch: *const fn (*anyopaque, Action) void,
     poll: *const fn (*anyopaque) Snapshot,
     initial_preferences: Preferences = .{},
-    /// Validate navigation and resolve links before the view remembers or
-    /// displays a destination. History copies the returned key immediately.
+    /// Pure navigation policy, evaluated before history during window input.
+    /// It may run during a nested message and must not enter the host or UI.
+    /// History copies the returned key immediately.
     prepare_route: ?*const fn (std.mem.Allocator, Route) anyerror!Route = null,
     /// Called once per frame revision after a visible stage blit and EndPaint.
     on_presented: ?*const fn (context: *anyopaque, ticket: u64, frame_revision: u64) void = null,

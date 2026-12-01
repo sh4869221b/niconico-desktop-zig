@@ -169,6 +169,9 @@ const Fonts = struct {
 };
 
 const App = struct {
+    const Deferred = struct { action: model.Action, player_ticket: u64 };
+    const Presentation = struct { ticket: u64, revision: u64 };
+
     host: model.Host,
     history: model.History = .{},
     prefs: model.Preferences,
@@ -178,12 +181,24 @@ const App = struct {
     player_ready: bool = false,
     main_fonts: Fonts = .{},
     player_fonts: Fonts = .{},
-    snap: model.Snapshot = .{},
+    snap: ?model.Snapshot = null,
+    ticking: bool = false,
+    deferred_paint: bool = false,
+    message_loop: bool = false,
+    calling_host: bool = false,
+    deferred_actions: std.ArrayList(Deferred) = .empty,
+    action_strings: std.heap.ArenaAllocator = .init(a),
+    deferred_close: bool = false,
+    emergency_seek: ?Deferred = null,
+    deferred_presentation: ?Presentation = null,
+    action_memory_failed: bool = false,
     page_ticket: u64 = 0,
     player_ticket: u64 = 0,
     page_revision: ?u64 = null,
     player_revision: ?u64 = null,
     presented_revision: ?u64 = null,
+    pre_seek_revision: ?u64 = null,
+    last_ready_position: ?model.Resume = null,
     video_id: []u8 = &.{},
     last_account: ?u64 = null,
     full: bool = false,
@@ -197,16 +212,112 @@ const App = struct {
     poll_interval: u32 = 0,
 
     fn send(self: *App, command: model.Action) void {
-        self.host.dispatch(self.host.context, command);
+        const outermost = !self.calling_host;
+        self.calling_host = true;
+        defer if (outermost) self.finishHostCall();
+        if (command == .close_player) {
+            // A close must stop the endpoint even if allocation fails.
+            self.deferred_close = true;
+            return;
+        }
+        var event: Deferred = .{ .player_ticket = self.player_ticket, .action = command };
+        if (command == .seek_ms) self.emergency_seek = null;
+        event.action = self.ownAction(command) catch {
+            self.deferFailed(event);
+            return;
+        };
+        if (outermost) {
+            self.host.dispatch(self.host.context, event.action);
+        } else {
+            self.deferred_actions.append(a, event) catch self.deferFailed(event);
+        }
+    }
+
+    // Even the outermost dispatch can synchronously navigate and replace its
+    // source string before its caller finishes inspecting the argument.
+    fn ownAction(self: *App, action: model.Action) !model.Action {
+        var copy = action;
+        const arena = self.action_strings.allocator();
+        switch (copy) {
+            .browse => |*b| b.route.key = try arena.dupe(u8, b.route.key),
+            .save => |*r| r.key = try arena.dupe(u8, r.key),
+            .open_player => |*p| p.video_id = try arena.dupe(u8, p.video_id),
+            .block => |*b| {
+                b.author.id = try arena.dupe(u8, b.author.id);
+                b.author.video = try arena.dupe(u8, b.author.video);
+            },
+            else => {},
+        }
+        return copy;
+    }
+
+    fn deferFailed(self: *App, event: Deferred) void {
+        switch (event.action) {
+            .seek_ms => self.emergency_seek = event,
+            .open_player => self.deferred_close = true,
+            else => {},
+        }
+        self.action_memory_failed = true;
+    }
+
+    fn dispatchCurrent(self: *App, event: Deferred) void {
+        const current = switch (event.action) {
+            .open_player, .pause, .mute, .volume, .seek_ms, .block => self.player_ready and event.player_ticket == self.player_ticket,
+            .browse => |b| self.main_ready and b.ticket == self.page_ticket,
+            .login, .recheck_login => self.main_ready,
+            else => true,
+        };
+        if (current) self.host.dispatch(self.host.context, event.action);
+    }
+
+    // Win32 and COM can deliver synchronous messages inside any host callback.
+    // Drain them only after its stack has unwound. A later close invalidates
+    // all queued commands for the old player before a new open can run.
+    fn finishHostCall(self: *App) void {
+        var i: usize = 0;
+        while (true) {
+            if (self.deferred_close) {
+                self.deferred_close = false;
+                self.host.dispatch(self.host.context, .close_player);
+            } else if (i < self.deferred_actions.items.len) {
+                const event = self.deferred_actions.items[i];
+                i += 1;
+                self.dispatchCurrent(event);
+            } else if (self.emergency_seek) |event| {
+                self.emergency_seek = null;
+                self.dispatchCurrent(event);
+            } else if (self.deferred_presentation) |p| {
+                self.deferred_presentation = null;
+                const current = self.currentPlayer();
+                if (self.player_ready and p.ticket == self.player_ticket and current.frame != null and
+                    p.revision == current.frame_revision and p.revision != self.pre_seek_revision)
+                    self.host.on_presented.?(self.host.context, p.ticket, p.revision);
+            } else break;
+        }
+        self.deferred_actions.clearRetainingCapacity();
+        _ = self.action_strings.reset(.free_all);
+        self.calling_host = false;
+        if (self.action_memory_failed) {
+            self.action_memory_failed = false;
+            if (self.main_ready) _ = win.SetWindowTextW(child(self.main, .status), w("操作を保留するメモリが不足しています。"));
+        }
+    }
+
+    fn presented(self: *App, ticket: u64, revision: u64) void {
+        if (self.host.on_presented == null) return;
+        self.deferred_presentation = .{ .ticket = ticket, .revision = revision };
+        if (self.calling_host) return;
+        self.calling_host = true;
+        self.finishHostCall();
     }
 
     fn currentPage(self: *App) model.Page {
-        if (self.snap.page.ticket == self.page_ticket) return self.snap.page;
+        if (self.snap) |s| if (s.page.ticket == self.page_ticket) return s.page;
         return .{ .state = .loading };
     }
 
     fn currentPlayer(self: *App) model.Player {
-        if (self.snap.player.ticket == self.player_ticket) return self.snap.player;
+        if (self.snap) |s| if (s.player.ticket == self.player_ticket) return s.player;
         return .{ .state = .loading };
     }
 
@@ -372,7 +483,7 @@ const App = struct {
         s.set(.status, 16, s.height - 30, s.width - 32, 24);
     }
 
-    fn openPlayer(self: *App, id: []const u8) void {
+    fn openPlayer(self: *App, id: []const u8, resume_from: ?model.Resume) void {
         if (id.len == 0) return;
         const owned = a.dupe(u8, id) catch return;
         if (self.player == null) {
@@ -395,13 +506,15 @@ const App = struct {
         self.player_ticket += 1;
         self.player_revision = null;
         self.presented_revision = null;
+        self.pre_seek_revision = null;
+        self.last_ready_position = resume_from;
         self.pending_scrub = null;
         self.manage_ng = false;
         self.rebuildPlayer();
         self.transport(true, .{});
         _ = win.ShowWindow(self.player, if (win.IsIconic(self.player) != 0) 9 else 5);
         _ = win.SetForegroundWindow(self.player);
-        self.send(.{ .open_player = .{ .ticket = self.player_ticket, .video_id = self.video_id } });
+        self.send(.{ .open_player = .{ .ticket = self.player_ticket, .video_id = self.video_id, .resume_from = resume_from } });
         self.timer(16);
     }
 
@@ -606,6 +719,8 @@ const App = struct {
         if (p.state != .ready or p.duration_ms == 0) return;
         self.pending_scrub = null;
         self.followed = null;
+        self.pre_seek_revision = p.frame_revision;
+        _ = win.InvalidateRect(child(self.player, .stage), null, 0);
         self.send(.{ .seek_ms = @min(at, p.duration_ms) });
     }
 
@@ -688,29 +803,49 @@ const App = struct {
     }
 
     fn tick(self: *App) void {
+        if (self.ticking or self.calling_host) return;
+        self.ticking = true;
+        defer self.ticking = false;
+        // transport only compares scalar fields once the old snapshot expires.
         const previous = self.currentPlayer();
-        const previous_page = self.currentPage();
-        self.snap = self.host.poll(self.host.context);
-        const account_hash = std.hash.Wyhash.hash(0, self.snap.login_status);
+        const page_state = self.currentPage().state;
+        // A host may recycle all of the old slices at entry and synchronously
+        // trigger Win32 messages (e.g. a repaint) while obtaining the next one.
+        self.snap = null;
+        self.calling_host = true;
+        const snapshot = self.host.poll(self.host.context);
+        self.snap = if (self.main_ready) snapshot else null;
+        // Closing the browser inside poll still has to cancel the player.
+        self.finishHostCall();
+        if (!self.main_ready) return;
+        if (self.deferred_paint) {
+            self.deferred_paint = false;
+            _ = win.InvalidateRect(child(self.main, .items), null, 0);
+            if (self.player_ready) _ = win.InvalidateRect(child(self.player, .stage), null, 0);
+        }
+        const account_hash = std.hash.Wyhash.hash(0, snapshot.login_status);
         if (self.last_account != account_hash) {
             self.last_account = account_hash;
-            caption(child(self.main, .account), self.snap.login_status);
+            caption(child(self.main, .account), snapshot.login_status);
         }
-        const page = self.snap.page;
-        if (page.ticket == self.page_ticket and (self.page_revision != page.revision or previous_page.state != page.state)) {
+        const page = snapshot.page;
+        if (page.ticket == self.page_ticket and (self.page_revision != page.revision or page_state != page.state)) {
             if (self.page_revision != null) self.rememberSelection();
             self.page_revision = page.revision;
             self.populatePage();
         }
         if (!self.player_ready) return;
         const p = self.currentPlayer();
-        const changed = self.snap.player.ticket == self.player_ticket and (self.player_revision != p.revision or p.state != previous.state);
+        if (p.state == .ready)
+            self.last_ready_position = .{ .position_ms = p.position_ms, .paused = p.paused };
+        const changed = snapshot.player.ticket == self.player_ticket and (self.player_revision != p.revision or p.state != previous.state);
         if (changed) {
             self.player_revision = p.revision;
             self.rebuildPlayer();
         }
         self.transport(changed, previous);
-        self.timer(if (p.state == .ready and !p.paused and win.IsIconic(self.player) == 0) 16 else 120);
+        // The WASAPI pump shares this timer even when the video is minimized.
+        self.timer(if (p.state == .ready and !p.paused) 16 else 120);
     }
 
     fn setSort(self: *App, sort: model.Sort, ascending: bool) void {
@@ -777,7 +912,7 @@ const App = struct {
             },
             .order => self.setSort(r.sort, !r.ascending),
             .details => if (self.selectedTarget()) |target| self.go(target),
-            .play => if (self.playable()) |key| self.openPlayer(key),
+            .play => if (self.playable()) |key| self.openPlayer(key, null),
             .settings => self.settings(),
             else => {},
         }
@@ -811,7 +946,7 @@ const App = struct {
             .fullscreen => self.fullscreen(),
             .pause => if (p.state == .ready or p.state == .loading) self.send(.{ .pause = !p.paused }),
             .mute => if (p.state == .ready) self.send(.{ .mute = !p.muted }),
-            .retry => self.openPlayer(self.video_id),
+            .retry => if (p.state == .failed) self.openPlayer(self.video_id, self.last_ready_position),
             .danmaku, .list, .overview, .follow => {
                 switch (id) {
                     .danmaku => self.prefs.danmaku = !self.prefs.danmaku,
@@ -995,7 +1130,7 @@ fn preTranslate(app: *App, m: *win.Msg, is_player: bool) bool {
                 const card = app.currentPage().items[@intCast(hit)];
                 const x: u16 = @truncate(@as(usize, @bitCast(m.lp)));
                 if (card.target) |target| if (target.kind == .video and card.visibleThumbnail() != null and x < win.px(98, win.dpiForWindow(h))) {
-                    app.openPlayer(target.key);
+                    app.openPlayer(target.key, null);
                     // The listbox still needs its button-up to release capture.
                     return false;
                 };
@@ -1046,7 +1181,8 @@ fn controlId(raw: usize) ?Id {
     return null;
 }
 
-var active: ?*App = null;
+var running = std.atomic.Value(bool).init(false);
+threadlocal var active: ?*App = null;
 
 fn mainProc(h: H, code: u32, wp: usize, lp: isize) callconv(.winapi) isize {
     const app = active orelse return win.DefWindowProcW(h, code, wp, lp);
@@ -1062,7 +1198,7 @@ fn mainProc(h: H, code: u32, wp: usize, lp: isize) callconv(.winapi) isize {
         0x002b => if (lp != 0 and app.main_ready) {
             const item: *const win.DrawItem = @ptrFromInt(@as(usize, @bitCast(lp)));
             if (item.id == @backingInt(Id.items)) {
-                paintCard(app, item);
+                if (app.snap == null) app.deferred_paint = true else paintCard(app, item);
                 return 1;
             }
         },
@@ -1087,7 +1223,7 @@ fn mainProc(h: H, code: u32, wp: usize, lp: isize) callconv(.winapi) isize {
             _ = win.KillTimer(h, 1);
             if (app.player) |player| _ = win.DestroyWindow(player);
             app.main = null;
-            win.PostQuitMessage(0);
+            if (app.message_loop) win.PostQuitMessage(0);
             return 0;
         },
         else => {},
@@ -1154,11 +1290,22 @@ fn playerProc(h: H, code: u32, wp: usize, lp: isize) callconv(.winapi) isize {
 fn stageProc(h: H, code: u32, wp: usize, lp: isize) callconv(.winapi) isize {
     if (active) |app| switch (code) {
         0x000f => {
-            const p = app.currentPlayer();
+            if (app.snap == null) {
+                app.deferred_paint = true;
+                var info: win.Paint = undefined;
+                _ = win.BeginPaint(h, &info);
+                _ = win.EndPaint(h, &info);
+                return 0;
+            }
+            var p = app.currentPlayer();
+            if (app.pre_seek_revision == p.frame_revision) {
+                p.frame = null;
+                p.state = .loading;
+            }
             const painted = app.surface.paint(h, p, app.track, app.prefs.danmaku);
             if (painted and app.presented_revision != p.frame_revision and win.IsWindowVisible(h) != 0 and win.IsIconic(app.player) == 0) {
                 app.presented_revision = p.frame_revision;
-                if (app.host.on_presented) |callback| callback(app.host.context, p.ticket, p.frame_revision);
+                app.presented(p.ticket, p.frame_revision);
             }
             return 0;
         },
@@ -1186,8 +1333,11 @@ fn top(class: win.Z, title: win.Z, width: i32, height: i32) H {
 }
 
 pub fn run(host: model.Host) !void {
-    if (active != null) return error.AlreadyRunning;
+    if (running.cmpxchgStrong(false, true, .acquire, .monotonic) != null) return error.AlreadyRunning;
+    defer running.store(false, .release);
     var app: App = .{ .host = host, .prefs = host.initial_preferences };
+    defer app.action_strings.deinit();
+    defer app.deferred_actions.deinit(a);
     try app.history.go(a, .{});
     defer app.history.deinit(a);
     defer a.free(app.video_id);
@@ -1211,12 +1361,15 @@ pub fn run(host: model.Host) !void {
     app.main_ready = true;
     app.main_fonts.apply(app.main, false);
     app.load();
+    if (!app.main_ready) return;
     app.timer(120);
     if (app.poll_interval == 0) return error.CreateTimer;
     _ = win.ShowWindow(app.main, 5);
     _ = win.UpdateWindow(app.main);
     _ = win.SetFocus(child(app.main, .query));
     var m: win.Msg = undefined;
+    app.message_loop = true;
+    defer app.message_loop = false;
     while (true) {
         const result = win.GetMessageW(&m, null, 0, 0);
         if (result < 0) return error.WindowMessages;
