@@ -226,7 +226,17 @@ const App = struct {
         self.send(.{ .browse = .{ .ticket = self.page_ticket, .route = route } });
     }
 
-    fn go(self: *App, route: model.Route) void {
+    fn go(self: *App, destination: model.Route) void {
+        var temporary = std.heap.ArenaAllocator.init(a);
+        defer temporary.deinit();
+        const route = if (self.host.prepare_route) |prepare|
+            prepare(temporary.allocator(), destination) catch {
+                caption(child(self.main, .query), "");
+                caption(child(self.main, .status), "この入力は開けません。検索語かニコニコの公開ページを指定してください。");
+                return;
+            }
+        else
+            destination;
         self.rememberSelection();
         self.history.go(a, route) catch {
             caption(child(self.main, .status), "履歴を追加するメモリが不足しています。");

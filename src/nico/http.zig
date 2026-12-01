@@ -38,7 +38,7 @@ pub fn transport(client: *Http.Client) Transport {
     return .{ .context = client, .sendFn = send };
 }
 
-const Error = error{ Canceled, TimedOut, NetworkFailure, ResponseTooLarge, InvalidResponse, OutOfMemory };
+const Error = error{ Canceled, TimedOut, NetworkFailure, ProxyRefused, ResponseTooLarge, InvalidResponse, OutOfMemory };
 
 const Job = struct {
     client: *Http.Client,
@@ -74,6 +74,7 @@ fn classify(err: anyerror) Error {
     return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.Canceled => error.Canceled,
+        error.ProxyRefused => error.ProxyRefused,
         error.Timeout, error.TimedOut => error.TimedOut,
         error.StreamTooLong, error.ResponseTooLarge => error.ResponseTooLarge,
         error.InvalidResponse,
@@ -280,7 +281,9 @@ fn throughProxy(client: *Http.Client, proxy: *Http.Client.Proxy, arena: Allocato
     try conn.flush();
     var connect_reader = responseReader(conn.reader(), client.read_buffer_size);
     const connect_head = try receiveHead(&connect_reader);
-    if (connect_head.status != .ok) return error.NetworkFailure;
+    // An explicit refusal from the configured proxy ends this operation.
+    // Catalog searches can use another origin for ordinary service failures.
+    if (connect_head.status != .ok) return error.ProxyRefused;
 
     var encrypted_in_buf: [Tls.min_buffer_len]u8 = undefined;
     var encrypted_in = conn.reader().limited(.unlimited, &encrypted_in_buf);
@@ -510,7 +513,11 @@ test "proxy refusal, tunneled TLS handshake and request deadline through send" {
         var request = fixture_request;
         request.headers = &.{.{ .name = "X-Unit-Header", .value = "sample" }};
         request.timeout_ms = if (mode == .stall) 250 else 2_000;
-        const expected: anyerror = if (mode == .stall) error.TimedOut else error.NetworkFailure;
+        const expected: anyerror = switch (mode) {
+            .refuse => error.ProxyRefused,
+            .challenge => error.NetworkFailure,
+            .stall => error.TimedOut,
+        };
         try std.testing.expectError(expected, transport(&client).send(memory.allocator(), request));
         try std.testing.expect(fixture.received_connect.isSet());
         if (mode != .stall) try server_task.await(io);
